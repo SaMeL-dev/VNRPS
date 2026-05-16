@@ -32,8 +32,7 @@ stories/
 PERSONA.md
 
 # 개인 컨텍스트
-docs/handoff/
-docs/references/
+docs/
 
 # 런타임 데이터
 *.db
