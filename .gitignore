@@ -19,3 +19,33 @@ gradle-app.setting
 .project
 # JDT-specific (Eclipse Java Development Tools)
 .classpath
+
+# 로컬 idea 설정
+.idea
+
+# 로컬 에이전트 설정
+.claude
+CLAUDE.md
+
+# 페르소나·스토리 콘텐츠
+stories/
+PERSONA.md
+
+# 개인 컨텍스트
+docs/handoff/
+docs/references/
+
+# 런타임 데이터
+*.db
+chroma_db/
+scene_cache/
+
+# 환경
+.env
+config.yaml  # API 키 들어가면
+
+# Python·Node 표준
+__pycache__/
+node_modules/
+dist/
+.venv/
