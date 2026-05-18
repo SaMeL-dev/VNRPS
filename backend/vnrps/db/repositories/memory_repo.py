@@ -1,1 +1,333 @@
-pass
+import json
+from datetime import datetime, timedelta
+from typing import Optional
+
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vnrps.db.models import Goal, LongTermMemory, Relation, ShortTermMemory
+
+_TIER_MODEL = {
+    "short_term": ShortTermMemory,
+    "long_term": LongTermMemory,
+    "relations": Relation,
+    "goals": Goal,
+}
+
+_EDITABLE_FIELDS = {
+    "short_term": {"title", "summary", "day", "time_of_day", "characters"},
+    "long_term": {"title", "summary", "day", "time_of_day", "characters"},
+    "relations": {"relationship_type", "summary"},
+    "goals": {"goal", "status"},
+}
+
+
+class MemoryRepository:
+    def __init__(self, session: AsyncSession):
+        self._session = session
+
+    # ── list ──
+
+    async def list_entries(
+        self,
+        session_id: str,
+        tier: str,
+        sort: str = "recent",
+        cursor: Optional[str] = None,
+        limit: int = 20,
+    ) -> dict:
+        model = self._get_model(tier)
+
+        order_col = self._sort_column(model, sort)
+        desc = sort in ("recent", "day_desc")
+
+        stmt = select(model).where(model.session_id == session_id)
+
+        if cursor:
+            cursor_dt = datetime.fromisoformat(cursor)
+            if desc:
+                stmt = stmt.where(order_col < cursor_dt)
+            else:
+                stmt = stmt.where(order_col > cursor_dt)
+
+        if desc:
+            stmt = stmt.order_by(order_col.desc())
+        else:
+            stmt = stmt.order_by(order_col.asc())
+
+        stmt = stmt.limit(limit + 1)
+
+        result = await self._session.execute(stmt)
+        rows = list(result.scalars().all())
+
+        has_more = len(rows) > limit
+        items = rows[:limit]
+
+        total_stmt = select(func.count()).select_from(model).where(
+            model.session_id == session_id
+        )
+        total = (await self._session.execute(total_stmt)).scalar_one()
+
+        next_cursor = None
+        if has_more and items:
+            last = items[-1]
+            ts = getattr(last, "updated_at", None) or last.created_at
+            next_cursor = ts.isoformat()
+
+        return {
+            "tier": tier,
+            "total": total,
+            "items": [self._to_summary(tier, r) for r in items],
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }
+
+    # ── detail ──
+
+    async def get_detail(self, session_id: str, tier: str, entry_id: str) -> Optional[dict]:
+        model = self._get_model(tier)
+        stmt = select(model).where(
+            model.entry_id == entry_id, model.session_id == session_id
+        )
+        result = await self._session.execute(stmt)
+        row = result.scalar_one_or_none()
+        return self._to_full(tier, row) if row else None
+
+    # ── edit ──
+
+    async def edit(
+        self, session_id: str, tier: str, entry_id: str, patch: dict
+    ) -> dict:
+        model = self._get_model(tier)
+        allowed = _EDITABLE_FIELDS[tier]
+        filtered = {k: v for k, v in patch.items() if k in allowed}
+        if not filtered:
+            raise ValueError("No editable fields in patch")
+
+        if "characters" in filtered and isinstance(filtered["characters"], list):
+            filtered["characters"] = json.dumps(filtered["characters"], ensure_ascii=False)
+
+        filtered["edited_by_user"] = True
+        filtered["updated_at"] = datetime.utcnow()
+
+        stmt = (
+            update(model)
+            .where(model.entry_id == entry_id, model.session_id == session_id)
+            .values(**filtered)
+        )
+        result = await self._session.execute(stmt)
+        if result.rowcount == 0:
+            raise ValueError(f"Entry {entry_id} not found in {tier}")
+
+        return {
+            "entry_id": entry_id,
+            "tier": tier,
+            "updated_fields": list(filtered.keys()),
+            "updated_at": filtered["updated_at"],
+            "edited_by_user": True,
+        }
+
+    # ── add ──
+
+    async def add(
+        self,
+        session_id: str,
+        tier: str,
+        entry: dict,
+        anchor_relative_to: Optional[str] = None,
+        anchor_position: Optional[str] = None,
+    ) -> dict:
+        model = self._get_model(tier)
+        entry_id = await self._next_entry_id(session_id, tier)
+
+        if "characters" in entry and isinstance(entry["characters"], list):
+            entry["characters"] = json.dumps(entry["characters"], ensure_ascii=False)
+
+        now = datetime.utcnow()
+        if anchor_relative_to:
+            anchor_stmt = select(model).where(
+                model.entry_id == anchor_relative_to,
+                model.session_id == session_id,
+            )
+            anchor_result = await self._session.execute(anchor_stmt)
+            anchor_row = anchor_result.scalar_one_or_none()
+            if anchor_row:
+                ref_ts = getattr(anchor_row, "updated_at", None) or anchor_row.created_at
+                if anchor_position == "above":
+                    now = ref_ts - timedelta(seconds=1)
+                else:
+                    now = ref_ts + timedelta(seconds=1)
+
+        row = model(
+            entry_id=entry_id,
+            session_id=session_id,
+            created_at=now,
+            edited_by_user=True,
+            **entry,
+        )
+        if hasattr(row, "updated_at"):
+            row.updated_at = now
+
+        self._session.add(row)
+        await self._session.flush()
+
+        return {
+            "entry_id": entry_id,
+            "tier": tier,
+            "created_at": now,
+            "edited_by_user": True,
+        }
+
+    # ── delete ──
+
+    async def delete_entries(
+        self, session_id: str, tier: str, entry_ids: list[str]
+    ) -> dict:
+        model = self._get_model(tier)
+        stmt = delete(model).where(
+            model.session_id == session_id, model.entry_id.in_(entry_ids)
+        )
+        result = await self._session.execute(stmt)
+        deleted_count = result.rowcount
+
+        deleted = entry_ids[:deleted_count] if deleted_count == len(entry_ids) else []
+        not_found = []
+        if deleted_count < len(entry_ids):
+            existing_stmt = select(model.entry_id).where(
+                model.session_id == session_id, model.entry_id.in_(entry_ids)
+            )
+            existing_result = await self._session.execute(existing_stmt)
+            existing = set(existing_result.scalars().all())
+            deleted = [eid for eid in entry_ids if eid in existing]
+            not_found = [eid for eid in entry_ids if eid not in existing]
+
+        return {
+            "tier": tier,
+            "deleted": deleted if deleted else entry_ids,
+            "not_found": not_found,
+            "deleted_at": datetime.utcnow(),
+        }
+
+    # ── bulk helpers for branch copy ──
+
+    async def copy_all(
+        self, source_session_id: str, target_session_id: str, tier: str
+    ) -> int:
+        model = self._get_model(tier)
+        stmt = select(model).where(model.session_id == source_session_id)
+        result = await self._session.execute(stmt)
+        rows = result.scalars().all()
+
+        count = 0
+        for row in rows:
+            data = {c.name: getattr(row, c.name) for c in model.__table__.columns}
+            data["session_id"] = target_session_id
+            self._session.add(model(**data))
+            count += 1
+
+        await self._session.flush()
+        return count
+
+    # ── internal helpers ──
+
+    @staticmethod
+    def _get_model(tier: str):
+        model = _TIER_MODEL.get(tier)
+        if model is None:
+            raise ValueError(f"Unknown tier: {tier}")
+        return model
+
+    @staticmethod
+    def _sort_column(model, sort: str):
+        if sort in ("day_asc", "day_desc"):
+            return model.day
+        return model.updated_at if hasattr(model, "updated_at") else model.created_at
+
+    async def _next_entry_id(self, session_id: str, tier: str) -> str:
+        prefix_map = {
+            "short_term": "st_",
+            "long_term": "lt_",
+            "relations": "rel_",
+            "goals": "goal_",
+        }
+        prefix = prefix_map[tier]
+        model = self._get_model(tier)
+
+        stmt = select(func.count()).select_from(model).where(
+            model.session_id == session_id
+        )
+        result = await self._session.execute(stmt)
+        count = result.scalar_one()
+        return f"{prefix}{count:03d}"
+
+    @staticmethod
+    def _to_summary(tier: str, row) -> dict:
+        base = {"entry_id": row.entry_id}
+        if tier in ("short_term", "long_term"):
+            base.update({
+                "title": row.title,
+                "day": row.day,
+                "time_of_day": row.time_of_day,
+                "updated_at": row.updated_at,
+            })
+        elif tier == "relations":
+            base.update({
+                "character": row.character,
+                "relationship_type": row.relationship_type,
+                "summary": row.summary,
+            })
+        elif tier == "goals":
+            base.update({
+                "character": row.character,
+                "goal": row.goal,
+                "status": row.status,
+            })
+        return base
+
+    @staticmethod
+    def _to_full(tier: str, row) -> dict:
+        if tier in ("short_term", "long_term"):
+            chars = row.characters
+            if isinstance(chars, str):
+                try:
+                    chars = json.loads(chars)
+                except json.JSONDecodeError:
+                    chars = [chars]
+            result = {
+                "entry_id": row.entry_id,
+                "tier": tier,
+                "title": row.title,
+                "summary": row.summary,
+                "day": row.day,
+                "time_of_day": row.time_of_day,
+                "characters": chars,
+                "turn_id_range": [row.turn_id_start, row.turn_id_end],
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "edited_by_user": row.edited_by_user,
+            }
+            if tier == "long_term":
+                result["promoted_from"] = row.promoted_from
+            return result
+        elif tier == "relations":
+            return {
+                "entry_id": row.entry_id,
+                "tier": tier,
+                "character": row.character,
+                "relationship_type": row.relationship_type,
+                "summary": row.summary,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "edited_by_user": row.edited_by_user,
+            }
+        else:  # goals
+            return {
+                "entry_id": row.entry_id,
+                "tier": tier,
+                "character": row.character,
+                "goal": row.goal,
+                "status": row.status,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "edited_by_user": row.edited_by_user,
+            }
