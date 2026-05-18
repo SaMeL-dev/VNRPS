@@ -1,1 +1,111 @@
-pass
+"""설정 모델 — API_SPEC §11.4."""
+
+from typing import Literal
+
+from pydantic import BaseModel
+
+
+class ClaudeConfig(BaseModel):
+    model: str = "claude-opus-4-7"
+    api_key: str = ""
+    temperature: float = 1.0
+    max_tokens: int = 4096
+
+
+class GeminiConfig(BaseModel):
+    model: str = "gemini-2.0-flash-exp"
+    api_key: str = ""
+    temperature: float = 1.1
+    safety_block_none: bool = True
+
+
+class LLMConfig(BaseModel):
+    active_provider: Literal["claude", "gemini"] = "claude"
+    fallback_provider: Literal["claude", "gemini"] = "gemini"
+    retry_on_refusal: int = 1
+    claude: ClaudeConfig = ClaudeConfig()
+    gemini: GeminiConfig = GeminiConfig()
+
+
+class MemoryConfig(BaseModel):
+    working_context_window: int = 10
+    short_term_max_slots: int = 6
+    long_term_promote_threshold: int = 6
+
+
+class SuggestionsConfig(BaseModel):
+    enabled: bool = True
+    click_auto_send: bool = False
+
+
+class ImageConfig(BaseModel):
+    enabled: bool = True
+    endpoint: str = "http://127.0.0.1:8188"
+    workflow_path: str = "workflows/sdxl_anime.json"
+    generation_strategy: Literal["every_turn", "scene_change_only"] = "every_turn"
+    queue_max: int = 3
+    prompt_node_id: str = "6"
+
+
+class TTSConfig(BaseModel):
+    endpoint: str = "http://127.0.0.1:9880"
+    voice_mode: Literal["full", "dialogue_only"] = "dialogue_only"
+    text_split_method: str = "cut1"
+    streaming_mode: int = 1
+
+
+class DBConfig(BaseModel):
+    sqlite_path_template: str = (
+        "stories/{story}/users/{user}/sessions/{session}/session.db"
+    )
+    pragma_journal_mode: Literal["WAL", "DELETE", "TRUNCATE", "PERSIST", "MEMORY"] = (
+        "WAL"
+    )
+    pragma_synchronous: Literal["OFF", "NORMAL", "FULL", "EXTRA"] = "NORMAL"
+
+
+class RegenerateConfig(BaseModel):
+    max_candidates: int = 0
+    cleanup_on_next_turn: bool = True
+    preserve_audio: bool = False
+
+
+class BranchConfig(BaseModel):
+    copy_chroma_db: bool = True
+    copy_scene_cache: bool = True
+
+
+class UserConfig(BaseModel):
+    active: str = "local"
+
+
+class DebugConfig(BaseModel):
+    enabled: bool = False
+
+
+class StoryConfig(BaseModel):
+    active: str = "lana_default"
+
+
+class SessionConfig(BaseModel):
+    default_title: str = "라나와의 첫 만남"
+
+
+class NSFWConfig(BaseModel):
+    enabled: bool = True
+
+
+class AppSettings(BaseModel):
+    llm: LLMConfig = LLMConfig()
+    memory: MemoryConfig = MemoryConfig()
+    db: DBConfig = DBConfig()
+    tts: TTSConfig = TTSConfig()
+    image: ImageConfig = ImageConfig()
+    suggestions: SuggestionsConfig = SuggestionsConfig()
+    regenerate: RegenerateConfig = RegenerateConfig()
+    branch: BranchConfig = BranchConfig()
+    debug: DebugConfig = DebugConfig()
+    story: StoryConfig = StoryConfig()
+    user: UserConfig = UserConfig()
+    session: SessionConfig = SessionConfig()
+    nsfw: NSFWConfig = NSFWConfig()
