@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 
 from vnrps.api.deps import RequestContext, get_services, parse_headers
+from vnrps.db.repositories.memory_repo import MemoryRepository
 from vnrps.db.repositories.regen_repo import RegenRepository
 from vnrps.db.repositories.sessions_repo import SessionsRepository
 from vnrps.db.repositories.turns_repo import TurnsRepository
@@ -185,12 +186,21 @@ async def post_scene_turn(
                 turns_repo = TurnsRepository(db)
                 regen_repo = RegenRepository(db)
                 sessions_repo = SessionsRepository(db)
+                memory_repo = MemoryRepository(db)
+
+                memory_manager = svc.get_memory_manager(
+                    story_id=ctx.story_id,
+                    user_id=ctx.user_id,
+                    session_id=ctx.session_id,
+                    memory_repo=memory_repo,
+                    turns_repo=turns_repo,
+                )
 
                 orchestrator = Orchestrator(
                     turns_repo=turns_repo,
                     regen_repo=regen_repo,
                     sessions_repo=sessions_repo,
-                    memory_manager=svc.memory_manager,
+                    memory_manager=memory_manager,
                     llm_adapter=svc.llm_adapter,
                     tts_dispatcher=svc.tts_dispatcher,
                     image_adapter=svc.image_adapter,
