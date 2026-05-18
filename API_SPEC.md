@@ -1,8 +1,8 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.0 (Regenerate + 턴 편집·삭제·분기 + 세션 관리 + SQLite ORM 매핑 + user_id 헤더)
-> **Last Updated:** 2026-05-14
+> **Version:** 0.2.1 (정합성 보정)
+> **Last Updated:** 2026-05-18
 > **참조 문서:** `ARCHITECTURE.md`
 
 ---
@@ -1440,7 +1440,7 @@ retry: <optional_reconnect_ms>
 
 빈 줄(`\n\n`)이 이벤트 경계. 모든 페이로드는 단일 라인 JSON. 멀티라인이 필요한 텍스트는 `\n` 이스케이프.
 
-### 6.2 이벤트 종류 (정상 턴 9종 + Regenerate 3종 + Branch 3종 + 보조 2종, v0.2.0 갱신)
+### 6.2 이벤트 종류 (정상 턴 9종 + Regenerate 2종(재사용 4종 별도) + Branch 3종 + 보조 2종, v0.2.0 갱신)
 
 **정상 턴 이벤트 (9종)**
 
@@ -2103,7 +2103,7 @@ ARCHITECTURE 3.3의 9단계를 그대로 반영. 시스템 프롬프트와 messa
 
 ### 8.1 System Prompt (Claude의 `system` 파라미터)
 
-다음 8개 섹션을 순서대로 연결한 단일 문자열:
+다음 9개 섹션을 순서대로 연결한 단일 문자열:
 
 ```
 [1] NSFW 컨텍스트 + Hard Limits
@@ -2988,4 +2988,4 @@ Branch 실패 케이스 (v0.2.0 신규):
 |---|---|---|
 | 2026-05-06 | 0.1.0 | 최초 작성. ARCHITECTURE v0.2.1 + 세션 합의 17개 결정 사항 반영. 이미지 매 턴 생성, 추천답변 9번째 SSE 이벤트, session_id 폴더 미리 반영 등 |
 | 2026-05-14 | 0.2.0 | **ARCHITECTURE v0.2.3 패치 반영**.<br>**신규 엔드포인트 10개**:<br>- `POST /scene/turn/regenerate` (SSE) — 답변 비교 후보 생성<br>- `POST /scene/turn/regenerate/select` — 후보 선택<br>- `POST /turn/edit` — 턴 수정 + 영향받은 요약 재생성 트리거<br>- `POST /turn/delete` — 턴 삭제 (single / cascade)<br>- `POST /scene/branch` (SSE) — 분기 세션 생성<br>- `GET /sessions` — 세션 목록<br>- `POST /sessions` — 신규 세션<br>- `PATCH /sessions/{id}` — 세션 메타 갱신<br>- `DELETE /sessions/{id}` — 세션 삭제<br>- `GET /stories` — 작품 목록<br>**신규 SSE 이벤트 7종**:<br>- `regen_started`, `regen_completed` (Regenerate)<br>- `branch_started`, `branch_progress`, `branch_completed`, `branch_failed` (Branch)<br>- 기존 페이로드 4종에 `candidate_id` 필드 추가 (text_chunk, audio_fragment, scene_image, suggestions)<br>**공통 헤더 변경**:<br>- `X-User-Id` 헤더 추가 (MVP 미전송 시 `"local"`)<br>- `X-Session-Id` 정책 갱신 (default + 분기 시 UUID v4 활성)<br>**세션 모델 갱신** (§4):<br>- 폴더 구조 `stories/{story}/users/{user}/sessions/{session}/` 반영<br>- 세션 메타 스키마 정의 (parent_session_id, branched_from_turn_id 포함)<br>**`/scene/state` 응답 확장**:<br>- `session_meta` 필드 추가<br>- `regen_state` 필드 추가 (강제 새로고침 후 후보 풀 복원)<br>- `user_id` 필드 추가<br>**§5.1.6 다음 턴 진입 시 Regenerate cleanup 명시**<br>**§11 데이터 스키마 대폭 확장**:<br>- pydantic 모델 6개 추가 (RegenerateRequest, RegenerateSelectRequest, TurnEditRequest, TurnDeleteRequest, BranchRequest, SessionMeta 등)<br>- SSE 페이로드 6개 추가 (RegenStartedPayload, RegenCompletedPayload, BranchStartedPayload, BranchProgressPayload, BranchCompletedPayload, BranchFailedPayload)<br>- **§11.5 SQLAlchemy ORM 모델 신규** (Turn, ShortTermMemory, LongTermMemory, Relation, Goal, Session, RegenCandidate, TokenUsageLog 8종)<br>- **§11.6 Repository 인터페이스 신규** (turns_repo, regen_repo 시그니처)<br>- **§11.7 SQLite 마이그레이션** (schema_version 추적)<br>- 설정 모델에 DBConfig, RegenerateConfig, BranchConfig, UserConfig 추가<br>**부록 B SSE 시퀀스에 Regenerate·Branch 케이스 5종 추가**<br>**참조 ARCHITECTURE 버전**: v0.2.1 → v0.2.3 |
-
+| 2026-05-18 | 0.2.1 | §6.2 헤더의 "Regenerate 3종" 표기를 "Regenerate 2종(재사용 4종 별도)"으로 보정. API_SPEC §8.1 L2106 첫줄 "다음 8개 섹션을 순서대로 연결한 단일 문자열" -> 9개로 보정.
