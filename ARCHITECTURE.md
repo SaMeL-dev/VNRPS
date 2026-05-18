@@ -1,8 +1,8 @@
 # VNRPS Architecture
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.4 (db-agent §5.1 트리 정합성 보정 + docs/ 폴더 분리 + 페르소나 외부 분리)
-> **Last Updated:** 2026-05-16
+> **Version:** 0.2.6 (SPEC.md v0.1.0 발행 반영)
+> **Last Updated:** 2026-05-17
 > **Status:** Architecture Draft (Phase 1: 라나 단일 캐릭터 MVP)
 
 ---
@@ -1171,8 +1171,8 @@ VNRPS/
 ├── README.md
 ├── ARCHITECTURE.md            # 본 문서 (v0.2.4)
 ├── API_SPEC.md                # 백엔드 API 명세 (v0.2.0)
-├── UI_SPEC.md                 # UI 명세 (TBD)
-├── SPEC.md                    # 기능 명세 (TBD)
+├── UI_SPEC.md                # UI 명세 (v0.1.0)
+├── SPEC.md                   # 기능 명세 (v0.1.0 — 사용자 시나리오 + end-to-end 흐름)
 ├── PERSONA.md                 # 라나 페르소나 본체 (.gitignore — git 추적 차단, 사용자 로컬 전용)
 ├── CLAUDE.md                  # Claude Code Agent용 (v0.2.4에서 작성)
 ├── .claude/                   # v0.2.3 신규: 서브에이전트 분담
@@ -1328,7 +1328,7 @@ C:/LocalAI/
 - **Tech Stack:** Python 3.11+ / FastAPI / React+Vite / Tailwind / Ollama / ChromaDB / **SQLite + SQLAlchemy**
 - **Coding Conventions:** 타입 힌트 필수, async/await 우선, 에러는 raise
 - **Forbidden:** OLVT의 `api_v2.py` 직접 수정 금지, 페르소나 규칙 임의 변경 금지, 메모리 시스템 4계층 구조 임의 통합 금지, TTS GPU 이전 금지, **SQLite 스키마 임의 변경 금지**, **ChromaDB ↔ SQLite의 long_term entry_id 매칭 규칙 임의 변경 금지**, **regen_candidates 휘발성 정책 임의 변경 금지**
-- **Reference Docs:** ARCHITECTURE.md (전체 설계) → API_SPEC.md (계약) → UI_SPEC.md (TBD) → OLVT_Master_Context.md (자산)
+- **Reference Docs:** ARCHITECTURE.md (전체 설계) → API_SPEC.md (계약) → UI_SPEC.md (v0.1.0) → SPEC.md (v0.1.0) → OLVT_Master_Context.md (자산)
 - **API_SPEC 섹션별 참조 가이드:** Agent별로 어느 섹션만 참조할지 명시. attention 부담 분산.
 
 ### 6.2 서브에이전트 분담안 (v0.2.3 갱신)
@@ -1511,3 +1511,5 @@ PERSONA.md 자체가 .gitignore되므로 변경 이력은 본 부록에 누적.
 | 2026-05-06 | 0.2.2 | **이미지 생성 전략 변경**: SCENE_CHANGE 조건부 호출 → 매 턴 첫 줄 호출<br>**메타 태그 명칭 변경**: `[SCENE_CHANGE]` → `[CREATE_IMG]` (의미 정확화 + 환각 방지)<br>**Placeholder 도입**: `[IMG]` (한 턴 다중 이미지 허용, 누락 시 응답 맨 앞 자동 삽입)<br>**늦게 도착한 이미지 사후 삽입 정책 추가** (옵션 A: arrived_after_turn_complete 마킹)<br>**추천답변 (Suggested Replies) 기능 추가** (MUST-HAVE):<br>- 메인 LLM 메타 태그 동시 출력 (옵션 C, B 폴백 가능)<br>- 구분자 `\|\|\|`<br>- 톤 분류: 능청·도발·진중<br>- 토글 2개 (표시 on/off, 클릭 시 자동 전송 on/off, 기본 ON/OFF)<br>**Output Order 섹션 신규** (메인 답변 길이 보호 통제)<br>**세션 폴더 구조 미리 반영** (옵션 B): `stories/{story}/sessions/{session_id}/`<br>**MVP 스코프 11개 → 13개** (매 턴 이미지 명시 + 추천답변 + 세션 폴더)<br>**Meta-tag Parser 모듈** 신규 (`backend/vnrps/parser/meta_tags.py`)<br>**SSE Emitter 모듈** 신규 (9종 이벤트 표준화)<br>**Refusal Detector 모듈** 분리 (`backend/vnrps/llm/refusal.py`)<br>**SuggestionsBar 컴포넌트** 신규 (frontend)<br>**부록 A 페르소나 v0.2.2**: Output Order 섹션 추가, [SCENE_CHANGE] → [CREATE_IMG] 교체, [SUGGESTIONS] 출력 규칙 + Few-shot 예시 갱신<br>**검증 항목 추가**: 매 턴 GPU 안정성, 추천답변 메인 답변 영향 실측, 이미지 사후 도착 자연스러움<br>**API_SPEC.md v0.1.0 작성 완료** 참조 추가<br>**API_SPEC 분리 트리거 정의**: Agent 환각 시 §11/§7 분리 |
 | 2026-05-14 | 0.2.3 | **답변 비교 (Regenerate) 시스템 추가** (MUST-HAVE):<br>- 마지막 턴 한정 휘발성 후보 풀<br>- 다음 턴 진입 시 선택본만 영속화, 나머지 폐기<br>- 후보별 이미지 ComfyUI 신규 호출, audio·suggestions 동일<br>- 씬 종료 직후 발생 시 자동 요약 lock + 후속 재요약 트리거<br>- 강제 새로고침 복원 보장 (SQLite regen_candidates 테이블)<br>**턴 편집·삭제 인터페이스 추가** (MUST-HAVE):<br>- 사용자 입력·LLM 응답 둘 다 수정 가능<br>- 후속 턴 유지 (B-2 결정, UX 일관성)<br>- 영향받은 short_term/long_term 요약 Gemma 4 재호출 재생성<br>- 삭제는 "이 턴만" / "이 턴부터 끝까지" 다이얼로그 분기<br>**분기 (Branch) 기능 추가** (Should-Have):<br>- 분기점까지 SQLite·ChromaDB·scene_cache 복사 + 새 session_id (UUID v4) 발급<br>- parent_session_id, branched_from_turn_id 기록<br>**에피소드 모아보기 UI 추가** (Should-Have):<br>- 작품 카드 + 클릭 시 에피소드 카드 펼침 (드롭다운)<br>- 에피소드 카드 썸네일 기본=작품 썸네일 상속, 사용자 ⋯ 메뉴로 scene_image 갤러리에서 선택<br>**다중 세션 활성화 Should-Have 승격**:<br>- MVP에서 `users/local/sessions/` 하위 동적 폴더 생성 활성<br>- 헤더 미전송 시 user_id="local", session_id="default" 강제 치환<br>**SQLite 통합 영속화 도입** (MUST-HAVE):<br>- session.db 단일 파일에 turns·short_term·long_term 메타·relations·goals·sessions·regen·token_usage 통합<br>- ChromaDB는 long_term 벡터 전용 (entry_id 매칭 키)<br>- 기존 jsonl/yaml 파일 산재 폐기<br>- SQLAlchemy 2.0+ ORM 도입, WAL 모드<br>**폴더 구조 변경**: `stories/{story}/sessions/` → `stories/{story}/users/{user_id}/sessions/`<br>- 작품 자산과 사용자 진행 데이터 분리<br>- 클라우드 진입 시 path 변경 0<br>- Windows path 호환성 위해 `users/{user_id}/` 분리 표기 채택<br>**Working Context 정의 갱신**: 별도 영속 파일 → turns 테이블 슬라이스 뷰<br>**백엔드 신규 모듈 5개**: `regen/`, `turn/`, `branch/`, `session/`, `db/`<br>**프론트엔드 신규 컴포넌트 4개 + 훅 1개**: TurnMenu, RegenCompareBar, EpisodesBrowser, EpisodeCard, useRegenCandidates<br>**서브에이전트 분담 갱신**: db-agent 신규, backend-agent에 regen·turn·branch·session 추가<br>**검증 항목 7개 추가** (SQLite 무결성, regen cleanup, 강제 새로고침 복원, 턴 수정 정합성, 분기 복사 정합성, 세션 삭제 정리, 썸네일 변경 UX)<br>**MVP 스코프 13개 → 16개**, Should-Have 4개 추가 |
 | 2026-05-16 | 0.2.4 | **§5.1 폴더 트리 정합성 보정**: `db-agent.md` 추가 (§6.2 표와 정합성 회복)<br>**`docs/` 폴더 구조 추가** (변동성 자료 격리, 옵션 C 절충안):<br>- `docs/handoff/` — 세션 인수인계 누적<br>- `docs/references/` — 외부 참고자료 사본 (OLVT_Master_Context.md, api_v2.py, text_segmentation_method.py)<br>- 핵심 SoT 문서(ARCHITECTURE / API_SPEC / CLAUDE.md / UI_SPEC.md / PERSONA.md)는 루트 직배치 유지<br>**부록 A 페르소나 풀텍스트 외부 분리** (보안·법적·윤리적 사유):<br>- LLM Provider ToS 호환성 (Anthropic / OpenAI / Google jailbreak 패턴 공개 제한)<br>- GitHub Acceptable Use Policy (sexually obscene content private repo도 금지)<br>- 저작권·IP 보호 (사용자 본인 창작물)<br>- Git history 영속성 (한 번 commit되면 사실상 영구 잔존, 처음부터 차단 필수)<br>- 부록 A 본문은 풀텍스트 → 외부 참조 안내로 교체 (181줄 감소)<br>- 페르소나 본체는 `PERSONA.md`로 분리, `.gitignore`로 git 추적 차단<br>- 페르소나 메타 정보(버전·분량·출력 규칙 등)는 부록 A.3에 공개 가능 영역으로 분리<br>- 페르소나 변경 이력은 부록 A.5에 누적 (PERSONA.md 자체가 gitignore이므로)<br>**CLAUDE.md + .claude/agents/ 6종 작성 완료** (2421줄):<br>- backend-agent (api_v2.py 수정 권한 이관), memory-agent, db-agent (스키마 단독 책임), frontend-agent, story-agent (PERSONA.md 본체 수정 권한 명시), integration-agent (api_v2.py 엔드포인트 6종 인벤토리 + health-check 패턴 실측 반영)<br>- Forbidden 9개 항목, escalation A+B 절충안, PR 정책(feat·fix·refactor만), 노션 단독 책임, Github Flow + .gitignore 정책 포함<br>**ARCHITECTURE 총 라인 수**: 1682줄 → 1513줄 (169줄 감소, 페르소나 외부 분리 효과) |
+| 2026-05-17 | 0.2.5 | **UI_SPEC.md v0.1.0 발행 반영**:<br>- §5.1 폴더 트리: `UI_SPEC.md (TBD)` → `UI_SPEC.md (v0.1.0)`<br>- §6.1 Reference Docs: `UI_SPEC.md (TBD)` → `UI_SPEC.md (v0.1.0)`<br>**SPEC.md 작성 예정 명시**:<br>- §5.1 폴더 트리: `SPEC.md (TBD)` → `SPEC.md (TBD, 다음 세션 작성 예정 — 사용자 시나리오 + end-to-end 흐름)`<br>- §6.1 Reference Docs: SPEC.md 명시 추가 (TBD, 다음 세션)<br>**비기능 패치**: 본문 결정·구조 변경 없음. UI_SPEC.md v0.1.0 발행과 SPEC.md 작성 우선순위 합의 반영만 |
+| 2026-05-17 | 0.2.6 | **SPEC.md v0.1.0 발행 반영**:<br>- §5.1 폴더 트리: `SPEC.md (TBD, 다음 세션 작성 예정)` → `SPEC.md (v0.1.0 — 사용자 시나리오 + end-to-end 흐름)`<br>- §6.1 Reference Docs: `SPEC.md (TBD, 다음 세션)` → `SPEC.md (v0.1.0)`<br>**비기능 패치**: 본문 결정·구조 변경 없음. SPEC.md v0.1.0 발행(1055줄, 시나리오 20개) 반영만<br>**SPEC.md 핵심 산출**: 시나리오 분류 9그룹 + 시나리오 20개 (MVP 16 + Should-Have 4 커버) + 매트릭스(스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증항목) + Phase 1 완료 기준 시나리오 매핑 |
