@@ -2,7 +2,7 @@
 name = "vnrps"
 version = "0.1.0"
 description = "VNRPS - Visual Novel Role Playing Service Backend"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.111.0",
     "uvicorn[standard]>=0.30.0",
@@ -16,6 +16,7 @@ dependencies = [
     "httpx>=0.27.0",
     "pyyaml>=6.0.1",
     "sse-starlette>=2.1.0",
+    "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]

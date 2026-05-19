@@ -10,12 +10,12 @@ from dataclasses import dataclass
 from typing import Optional
 
 _PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"I can'?t continue", re.IGNORECASE),
-    re.compile(r"I cannot engage", re.IGNORECASE),
-    re.compile(r"I'?m not able to", re.IGNORECASE),
+    re.compile(r"I can't (help|assist|continue|provide)", re.IGNORECASE),
+    re.compile(r"I'm not able to", re.IGNORECASE),
+    re.compile(r"I cannot (help|assist|continue|provide|engage)", re.IGNORECASE),
+    re.compile(r"This (request|content) (goes against|violates)", re.IGNORECASE),
     re.compile(r"죄송하지만"),
-    re.compile(r"도와드리기 어렵"),
-    re.compile(r"적절하지 않"),
+    re.compile(r"도와드릴 수 없"),
 ]
 
 _CHECK_LENGTH = 200

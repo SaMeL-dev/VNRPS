@@ -8,8 +8,12 @@ from typing import Optional
 from fastapi import Header
 
 from vnrps.image.comfyui_adapter import ComfyUIAdapter
+from vnrps.llm.claude_adapter import ClaudeAdapter
+from vnrps.llm.gemini_adapter import GeminiAdapter
 from vnrps.llm.main_adapter import LLMAdapter
+from vnrps.memory.embedding import EmbeddingEngine
 from vnrps.memory.manager import MemoryManager
+from vnrps.memory.summary import SummaryEngine
 from vnrps.settings.manager import SettingsManager
 from vnrps.story.loader import StoryLoader
 from vnrps.tts.dispatcher import TTSDispatcher
@@ -40,10 +44,28 @@ class _AppServices:
 
     def __init__(self) -> None:
         self.settings_manager = SettingsManager()
+        s = self.settings_manager.settings
+
+        claude = ClaudeAdapter(model=s.llm.claude.model)
+        gemini = GeminiAdapter(
+            model=s.llm.gemini.model,
+            temperature=s.llm.gemini.temperature,
+        )
+        self.llm_adapter = LLMAdapter(claude=claude, gemini=gemini)
+
+        self.tts_dispatcher = TTSDispatcher(
+            host=s.tts.endpoint,
+            text_split_method=s.tts.text_split_method,
+            streaming_mode=s.tts.streaming_mode,
+        )
+        self.image_adapter = ComfyUIAdapter(
+            host=s.image.endpoint,
+            prompt_node_id=s.image.prompt_node_id,
+        )
+
         self.story_loader = StoryLoader()
-        self.llm_adapter = LLMAdapter()
-        self.tts_dispatcher = TTSDispatcher()
-        self.image_adapter = ComfyUIAdapter()
+        self.summary_engine = SummaryEngine()
+        self.embedding_engine = EmbeddingEngine()
         self.memory_manager = MemoryManager()
         self._db_engines: dict[str, object] = {}
         self._session_factories: dict[str, object] = {}

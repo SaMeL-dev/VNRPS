@@ -1,6 +1,11 @@
+from pathlib import Path
+
+from dotenv import load_dotenv
 from fastapi import FastAPI
 
-from vnrps.api.scene import router as scene_router
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+from vnrps.api.scene import router as scene_router  # noqa: E402
 
 app = FastAPI(title="VNRPS", version="0.1.0")
 app.include_router(scene_router)
