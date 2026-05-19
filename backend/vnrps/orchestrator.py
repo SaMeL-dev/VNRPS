@@ -232,10 +232,11 @@ class Orchestrator:
 
         # ── 13. token_usage (debug 모드만) ──
         if debug_enabled:
+            usage = self._llm.last_usage or {}
             await emitter.emit_token_usage(
                 TokenUsagePayload(
-                    input_tokens=0,
-                    output_tokens=len(full_response),
+                    input_tokens=usage.get("input_tokens", 0),
+                    output_tokens=usage.get("output_tokens", 0),
                     model=self._settings.llm.claude.model
                     if active_provider == "claude"
                     else self._settings.llm.gemini.model,

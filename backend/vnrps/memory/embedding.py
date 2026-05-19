@@ -86,7 +86,6 @@ class EmbeddingService:
         """
         self._require_init()
 
-        # 컬렉션이 비어있을 때 query하면 ChromaDB가 에러를 던짐 → 미리 count 체크
         count = self._collection.count()
         if count == 0:
             return []
@@ -194,3 +193,15 @@ class EmbeddingService:
         self._collection = None
         self._initialized = False
         logger.debug("EmbeddingService closed.")
+
+    def health_check(self) -> dict:
+        """bge-m3 모델 로드 + ChromaDB 컬렉션 확인."""
+        try:
+            _get_embedder()
+            result: dict = {"status": "ok", "embedder": "BAAI/bge-m3"}
+            if self._initialized and self._client is not None:
+                collections = [c.name for c in self._client.list_collections()]
+                result["collections"] = collections
+            return result
+        except Exception as exc:
+            return {"status": "error", "message": str(exc)}
