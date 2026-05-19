@@ -1,127 +1,206 @@
-"""ChromaDB + bge-m3 임베딩 엔진 — API_SPEC §7.6.
+"""EmbeddingService — BAAI/bge-m3 + ChromaDB 어댑터.
 
-sentence-transformers BAAI/bge-m3 로컬 로드 + chromadb.PersistentClient k-NN 검색.
-첫 로드 시 HuggingFace Hub에서 모델 자동 다운로드 (~2GB).
+API_SPEC §7.6 구현.
+- SentenceTransformer 모델은 프로세스 전역 싱글턴 (1회 로드, ~2GB RAM)
+- ChromaDB PersistentClient는 세션별 격리 (세션마다 별도 chroma_db/ 디렉터리)
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+import logging
+from typing import Optional
 
-import chromadb
-from sentence_transformers import SentenceTransformer
+logger = logging.getLogger(__name__)
 
-_COLLECTION_NAME = "long_term_memory"
+# ── 전역 싱글턴: bge-m3 모델 (프로세스 1회 로드) ──
+_global_embedder = None
 
 
-class EmbeddingEngine:
-    def __init__(
-        self,
-        chroma_db_path: str | Path | None = None,
-        model_name: str = "BAAI/bge-m3",
-    ) -> None:
-        self._model_name = model_name
-        self._embedder: SentenceTransformer | None = None
-        self._chroma_db_path: str | None = str(chroma_db_path) if chroma_db_path else None
-        self._client: chromadb.ClientAPI | None = None
-        self._collection: chromadb.Collection | None = None
+def _get_embedder():
+    """SentenceTransformer 싱글턴 반환. 최초 호출 시 로드."""
+    global _global_embedder
+    if _global_embedder is None:
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore
+            logger.info("bge-m3 모델 로드 시작 (최초 1회)...")
+            _global_embedder = SentenceTransformer("BAAI/bge-m3")
+            logger.info("bge-m3 모델 로드 완료.")
+        except Exception as exc:
+            logger.error("bge-m3 모델 로드 실패: %s", exc)
+            raise
+    return _global_embedder
 
-    def _get_embedder(self) -> SentenceTransformer:
-        if self._embedder is None:
-            self._embedder = SentenceTransformer(self._model_name)
-        return self._embedder
 
-    def _get_collection(self, db_path: str | None = None) -> chromadb.Collection:
-        path = db_path or self._chroma_db_path
-        if path is None:
-            raise ValueError("chroma_db_path is required")
-        if self._client is None or self._chroma_db_path != path:
-            self._chroma_db_path = path
-            self._client = chromadb.PersistentClient(path=path)
-            self._collection = self._client.get_or_create_collection(
-                name=_COLLECTION_NAME,
-                metadata={"hnsw:space": "cosine"},
-            )
-        return self._collection  # type: ignore[return-value]
+class EmbeddingService:
+    """세션별 ChromaDB + 전역 bge-m3 임베딩 서비스.
 
-    def search_similar(
-        self,
-        query_text: str,
-        db_path: str | None = None,
-        top_k: int = 5,
-    ) -> list[dict[str, Any]]:
-        """query_text와 의미 유사한 long_term 엔트리 top-k 반환."""
-        embedder = self._get_embedder()
-        collection = self._get_collection(db_path)
-        query_embedding = embedder.encode(query_text).tolist()
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=top_k,
+    initialize() 호출 후 사용. 세션마다 별도 인스턴스를 생성해야 한다.
+    """
+
+    def __init__(self) -> None:
+        self._chroma_db_path: Optional[str] = None
+        self._client = None          # chromadb.PersistentClient
+        self._collection = None      # chromadb.Collection
+        self._initialized = False
+
+    def initialize(self, chroma_db_path: str) -> None:
+        """ChromaDB PersistentClient + collection 초기화.
+
+        Args:
+            chroma_db_path: 세션별 chroma_db/ 절대·상대 경로.
+                            예) stories/lana_default/users/local/sessions/default/chroma_db
+        """
+        if self._initialized and self._chroma_db_path == chroma_db_path:
+            return
+
+        try:
+            import chromadb  # type: ignore
+        except ImportError as exc:
+            raise ImportError("chromadb 패키지가 설치되어 있지 않습니다: pip install chromadb") from exc
+
+        self._chroma_db_path = chroma_db_path
+        self._client = chromadb.PersistentClient(path=chroma_db_path)
+        self._collection = self._client.get_or_create_collection(
+            name="long_term_memory",
+            metadata={"hnsw:space": "cosine"},
         )
-        if not results["ids"] or not results["ids"][0]:
-            return []
-        return [
-            {
-                "entry_id": eid,
-                "title": meta.get("title", ""),
-                "summary": doc,
-                "distance": dist,
-            }
-            for eid, meta, doc, dist in zip(
-                results["ids"][0],
-                results["metadatas"][0],
-                results["documents"][0],
-                results["distances"][0],
+        self._initialized = True
+        logger.info("ChromaDB 초기화 완료: %s", chroma_db_path)
+
+    def _require_init(self) -> None:
+        if not self._initialized or self._collection is None:
+            raise RuntimeError(
+                "EmbeddingService가 초기화되지 않았습니다. initialize(chroma_db_path) 먼저 호출하세요."
             )
-        ]
+
+    def search_similar(self, query_text: str, top_k: int = 5) -> list[dict]:
+        """query_text와 의미적으로 유사한 long_term 항목 top_k 반환.
+
+        Args:
+            query_text: 검색 쿼리 (사용자 입력)
+            top_k: 반환할 최대 결과 수 (기본 5, S-02 k-NN top-5)
+
+        Returns:
+            [{"entry_id": str, "title": str, "summary": str, "distance": float}, ...]
+            컬렉션이 비어있거나 top_k보다 항목이 적으면 존재하는 만큼 반환.
+        """
+        self._require_init()
+
+        count = self._collection.count()
+        if count == 0:
+            return []
+
+        actual_k = min(top_k, count)
+        embedder = _get_embedder()
+        query_embedding = embedder.encode(query_text).tolist()
+
+        results = self._collection.query(
+            query_embeddings=[query_embedding],
+            n_results=actual_k,
+        )
+
+        output = []
+        ids = results.get("ids", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
+        documents = results.get("documents", [[]])[0]
+        distances = results.get("distances", [[]])[0]
+
+        for entry_id, meta, doc, dist in zip(ids, metadatas, documents, distances):
+            output.append(
+                {
+                    "entry_id": entry_id,
+                    "title": meta.get("title", ""),
+                    "summary": doc,
+                    "distance": dist,
+                }
+            )
+
+        return output
 
     def add_entry(
         self,
         entry_id: str,
         title: str,
         summary: str,
-        metadata: dict[str, Any],
-        db_path: str | None = None,
+        metadata: dict,
     ) -> None:
-        """long_term 엔트리 추가. entry_id = lt_NNN 형식."""
-        embedder = self._get_embedder()
-        collection = self._get_collection(db_path)
+        """ChromaDB에 long_term 항목 추가.
+
+        Args:
+            entry_id: lt_NNN 형식 ID (SQLite long_term_memory entry_id와 동일)
+            title: 항목 제목 (metadata["title"]로 저장)
+            summary: 요약 본문 (임베딩 벡터 생성 + document로 저장)
+            metadata: 추가 메타 (day, time_of_day 등)
+        """
+        self._require_init()
+
+        embedder = _get_embedder()
         embedding = embedder.encode(summary).tolist()
-        collection.add(
+
+        self._collection.add(
             ids=[entry_id],
             embeddings=[embedding],
             documents=[summary],
             metadatas=[{"title": title, **metadata}],
         )
+        logger.debug("ChromaDB add: %s", entry_id)
 
     def update_entry(
         self,
         entry_id: str,
         title: str,
         summary: str,
-        metadata: dict[str, Any],
-        db_path: str | None = None,
+        metadata: dict,
     ) -> None:
-        """기존 long_term 엔트리 갱신. 사용자 편집 시 호출."""
-        embedder = self._get_embedder()
-        collection = self._get_collection(db_path)
+        """ChromaDB에서 long_term 항목 갱신 (summary/title 변경 시 embedding 재생성).
+
+        Args:
+            entry_id: 대상 항목 ID
+            title: 새 제목
+            summary: 새 요약 본문
+            metadata: 새 메타
+        """
+        self._require_init()
+
+        embedder = _get_embedder()
         embedding = embedder.encode(summary).tolist()
-        collection.update(
+
+        self._collection.update(
             ids=[entry_id],
             embeddings=[embedding],
             documents=[summary],
             metadatas=[{"title": title, **metadata}],
         )
+        logger.debug("ChromaDB update: %s", entry_id)
 
-    def health_check(self) -> dict[str, Any]:
-        """PersistentClient 초기화 + 컬렉션 list."""
+    def delete_entries(self, entry_ids: list[str]) -> None:
+        """ChromaDB에서 여러 항목 삭제.
+
+        Args:
+            entry_ids: 삭제할 entry_id 목록
+        """
+        self._require_init()
+
+        if not entry_ids:
+            return
+
+        self._collection.delete(ids=entry_ids)
+        logger.debug("ChromaDB delete: %s", entry_ids)
+
+    def close(self) -> None:
+        """리소스 정리. ChromaDB client 참조 해제."""
+        self._client = None
+        self._collection = None
+        self._initialized = False
+        logger.debug("EmbeddingService closed.")
+
+    def health_check(self) -> dict:
+        """bge-m3 모델 로드 + ChromaDB 컬렉션 확인."""
         try:
-            self._get_embedder()
-            result: dict[str, Any] = {"status": "ok", "embedder": self._model_name}
-            if self._chroma_db_path:
-                client = chromadb.PersistentClient(path=self._chroma_db_path)
-                collections = [c.name for c in client.list_collections()]
+            _get_embedder()
+            result: dict = {"status": "ok", "embedder": "BAAI/bge-m3"}
+            if self._initialized and self._client is not None:
+                collections = [c.name for c in self._client.list_collections()]
                 result["collections"] = collections
             return result
         except Exception as exc:

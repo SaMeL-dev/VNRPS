@@ -1,6 +1,6 @@
-"""Ollama 요약 엔진 — API_SPEC §7.5.
+"""SummaryService — Gemma 4 E4B (Ollama) 씬 요약 — API_SPEC §7.5.
 
-Gemma 4 E4B via Ollama POST /api/chat. 씬 종료 시 비동기 호출.
+Ollama POST /api/chat. 씬 종료 시 비동기 호출.
 thinking mode 비활성화 (요약 작업엔 불필요, latency 증가 원인).
 """
 
@@ -8,11 +8,23 @@ from __future__ import annotations
 
 import json
 import os
+from typing import Any
 
 import httpx
 
 
-class SummaryEngine:
+class SummaryService:
+    """씬 요약 서비스. Ollama/Gemma 4 E4B를 통해 6하원칙 기반 JSON 요약 생성.
+
+    summarize_scene() 반환값:
+        {
+            "title": str,           # 씬 제목 (15자 이내 권장)
+            "summary": str,         # 요약 본문
+            "characters": list[str],# 등장 인물 목록
+            "time_of_day": str,     # 아침 / 오후 / 저녁 / 밤
+        }
+    """
+
     def __init__(
         self,
         host: str | None = None,
@@ -23,8 +35,21 @@ class SummaryEngine:
         self._model = model
         self._timeout = timeout
 
-    async def summarize_scene(self, scene_turns: list[dict]) -> dict:
-        """씬 턴 목록 → 6하원칙 기반 JSON 요약."""
+    async def summarize_scene(self, scene_turns: list[dict]) -> dict[str, Any]:
+        """씬 턴 목록 → 6하원칙 기반 JSON 요약.
+
+        Args:
+            scene_turns: 씬에 포함된 턴 dict 목록.
+                각 dict는 {turn_id, user_input, assistant_response, day, time_of_day} 포함.
+
+        Returns:
+            {
+                "title": str,
+                "summary": str,
+                "characters": list[str],
+                "time_of_day": str,
+            }
+        """
         system = (
             "객관적 관찰자 시점에서 사건만 요약.\n"
             "페르소나 미적용. 6하원칙 기반.\n"
