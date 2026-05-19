@@ -1,9 +1,9 @@
 # VNRPS UI Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.0 (초안 — Lovable 베이스 프레임 + Portal 디자인 토큰)
-> **Last Updated:** 2026-05-17
-> **참조 문서:** `ARCHITECTURE.md` v0.2.4 (§3.1, §4.13~4.15), `API_SPEC.md` v0.2.0 (§5, §6), `DESIGN.md` (Portal Style Reference)
+> **Version:** 0.1.1 (정합성 보정)
+> **Last Updated:** 2026-05-18
+> **참조 문서:** `ARCHITECTURE.md` (§3.1, §4.13~4.15), `API_SPEC.md` (§5, §6), `DESIGN.md` (Portal Style Reference)
 > **베이스 자산:** `vnrps-template.zip` (사멜 직접 정리본, Lovable 생성)
 
 ---
@@ -1367,7 +1367,7 @@ type SettingsContextValue = {
 
 ## 7. SSE 이벤트 ↔ 컴포넌트 매핑
 
-API_SPEC.md §6.2의 SSE 이벤트 16종을 프론트 컴포넌트 동작에 매핑.
+API_SPEC.md §6.3의 SSE 이벤트 16종을 프론트 컴포넌트 동작에 매핑.
 
 ### 7.1 정상 턴 이벤트 (9종)
 
@@ -1383,7 +1383,8 @@ API_SPEC.md §6.2의 SSE 이벤트 16종을 프론트 컴포넌트 동작에 매
 | `token_usage` | `prompt_tokens`, `completion_tokens`, `cost_estimate` | DebugConsole | Token Usage 탭 누적 |
 | `turn_complete` | `turn_id`, `final_text`, `duration_ms` | Play.tsx | 로딩 해제, 입력창 활성, scroll to bottom, TurnMenu 활성 |
 
-### 7.2 Regenerate 이벤트 (3종)
+### 7.2 Regenerate 이벤트 (신규 2종 + 재사용 4종)
+신규 이벤트는 `regen_started`, `regen_completed` 2종. `text_chunk`, `audio_fragment`, `scene_image`, `suggestions`는 정상 턴 이벤트를 `candidate_id` 필드 추가하여 재사용.
 
 | 이벤트 | 페이로드 핵심 | 처리 컴포넌트 | UI 동작 |
 |---|---|---|---|
@@ -1402,12 +1403,13 @@ API_SPEC.md §6.2의 SSE 이벤트 16종을 프론트 컴포넌트 동작에 매
 | `branch_progress` | `stage` ("sqlite"/"chroma"/"images"), `progress_pct` | Play.tsx | Toast 업데이트 |
 | `branch_completed` | `new_session_id`, `session_meta` | Play.tsx + SessionSidebar | Toast dismiss, 새 세션으로 자동 전환, SessionSidebar 갱신 |
 
-### 7.4 보조 이벤트 (2종)
+### 7.4 보조 이벤트 (3종)
 
 | 이벤트 | 페이로드 핵심 | 처리 컴포넌트 | UI 동작 |
 |---|---|---|---|
 | `turn_paused` | `reason` ("refusal_max_retry" 등) | Play.tsx | LLMSwitcher 다이얼로그 활성 (재시도 / Gemini 전환 / 건너뛰기) |
 | `branch_failed` | `error_code`, `partial_progress` | Play.tsx | Toast 에러, 부분 진행분 정리 안내 |
+| `error` | `stage` (llm_call/tts_call/image_call/memory/internal/branch), `code`, `message`, `fatal`, `fallback_applied` | Play.tsx | `fatal: false` → Toast 경고 + 폴백 진행 (예: `tts_call` 실패 시 AudioQueue 무음, `image_call` 실패 시 [IMG] 자리 빈 공간 유지). `fatal: true` → SSE 종료 + 입력창 복원 + ConfirmDialog 에러 메시지 |
 
 ### 7.5 SSE 처리 hook (구현 가이드)
 
@@ -1595,6 +1597,11 @@ Tailwind 기본 브레이크포인트 사용:
 - SSE 16종 이벤트 ↔ 컴포넌트 매핑
 - 키보드 단축키·접근성·반응형 정책 정의
 - 사이드바 상단 헤더 제거 + center-edge floating toggle 반영 (사멜 직접 작업 결과)
+
+### v0.1.1 (2026-05-18) — 정합성 보정
+- 수정 1 — §7 헤더 카운트 (L1370) §6.2 → §6.3, 이벤트 16종 -> 17종
+- 수정 2 — §7.2 헤더 (L1386) 7.2 Regenerate 이벤트 (3종) -> (신규 2종 + 재사용 4종)
+- 수정 3 — §7.4 헤더 + error 행 추가 (L1405~L1410) | `error` |
 
 ### 향후 변경 예정 (Phase 1 후반 ~ Should-Have)
 

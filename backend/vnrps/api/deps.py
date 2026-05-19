@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 from fastapi import Header
 
 from vnrps.image.comfyui_adapter import ComfyUIAdapter
 from vnrps.llm.main_adapter import LLMAdapter
+from vnrps.memory.embedding import EmbeddingService
 from vnrps.memory.manager import MemoryManager
 from vnrps.settings.manager import SettingsManager
 from vnrps.story.loader import StoryLoader
@@ -36,7 +38,11 @@ def parse_headers(
 
 
 class _AppServices:
-    """싱글턴 서비스 컨테이너. startup에서 초기화."""
+    """싱글턴 서비스 컨테이너. startup에서 초기화.
+
+    EmbeddingService는 세션별로 ChromaDB 경로가 달라 요청 시 per-session 인스턴스를 반환.
+    MemoryManager는 요청 시 session-scoped 인스턴스를 생성 (memory_repo는 매 요청마다 새 db 세션 필요).
+    """
 
     def __init__(self) -> None:
         self.settings_manager = SettingsManager()
@@ -44,9 +50,59 @@ class _AppServices:
         self.llm_adapter = LLMAdapter()
         self.tts_dispatcher = TTSDispatcher()
         self.image_adapter = ComfyUIAdapter()
+        # MemoryManager: 기본값 인스턴스 (memory_repo/embedding 미주입).
+        # scene.py에서 Orchestrator에 전달할 때는 per-request로 재구성됨.
         self.memory_manager = MemoryManager()
         self._db_engines: dict[str, object] = {}
         self._session_factories: dict[str, object] = {}
+        # ChromaDB PersistentClient 캐시 (세션별 격리)
+        self._embedding_services: dict[str, EmbeddingService] = {}
+
+    def resolve_chroma_db_path(
+        self, story_id: str, user_id: str, session_id: str
+    ) -> str:
+        """세션별 chroma_db/ 경로 반환.
+
+        CLAUDE.md §11.6 폴더 구조:
+          stories/{story_id}/users/{user_id}/sessions/{session_id}/chroma_db
+        """
+        return str(
+            Path("stories") / story_id / "users" / user_id / "sessions" / session_id / "chroma_db"
+        )
+
+    def get_embedding_service(
+        self, story_id: str, user_id: str, session_id: str
+    ) -> EmbeddingService:
+        """세션별 EmbeddingService 반환 (초기화 포함). 캐시 재사용."""
+        key = f"{story_id}/{user_id}/{session_id}"
+        if key not in self._embedding_services:
+            svc = EmbeddingService()
+            chroma_path = self.resolve_chroma_db_path(story_id, user_id, session_id)
+            svc.initialize(chroma_path)
+            self._embedding_services[key] = svc
+        return self._embedding_services[key]
+
+    def get_memory_manager(
+        self,
+        story_id: str,
+        user_id: str,
+        session_id: str,
+        memory_repo=None,
+        turns_repo=None,
+    ) -> MemoryManager:
+        """session-scoped MemoryManager 생성.
+
+        EmbeddingService는 세션별 캐시에서 가져오고,
+        memory_repo / turns_repo는 호출부에서 주입해야 함 (DB session 수명 일치).
+        """
+        embedding_service = self.get_embedding_service(story_id, user_id, session_id)
+        settings = self.settings_manager.settings.memory
+        return MemoryManager(
+            memory_repo=memory_repo,
+            turns_repo=turns_repo,
+            embedding_service=embedding_service,
+            settings=settings,
+        )
 
     async def get_db_session_factory(self, story_id: str, user_id: str, session_id: str):
         """세션별 SQLite engine + session factory를 캐시하여 반환."""
