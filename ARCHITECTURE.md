@@ -1,8 +1,8 @@
 # VNRPS Architecture
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.6 (SPEC.md v0.1.0 발행 반영)
-> **Last Updated:** 2026-05-17
+> **Version:** 0.2.7 (frontend §5.1 폴더 트리 정합화 — 파일 기반 라우팅 + 글로벌 레이아웃 산출물 반영)
+> **Last Updated:** 2026-05-20
 > **Status:** Architecture Draft (Phase 1: 라나 단일 캐릭터 MVP)
 
 ---
@@ -1249,11 +1249,20 @@ VNRPS/
 │
 ├── frontend/
 │   ├── package.json
-│   ├── vite.config.ts
+│   ├── vite.config.ts                # v0.2.7 신규: @tanstack/router-vite-plugin 등록
 │   ├── src/
 │   │   ├── main.tsx
-│   │   ├── App.tsx
+│   │   ├── App.tsx                   # v0.2.7 갱신: RouterProvider 단일 슬림화
+│   │   ├── styles.css                # v0.2.7 신규: UI_SPEC §3.1 디자인 토큰 1차 SoT (구 index.css 리네임)
+│   │   ├── routeTree.gen.ts          # v0.2.7 신규: vite 플러그인 자동 생성 (.gitignore 추적 차단)
+│   │   ├── routes/                   # v0.2.7 신규: UI_SPEC §4.2 파일 기반 라우팅
+│   │   │   ├── __root.tsx            # SessionSidebar + SiteHeader 글로벌 마운트 + NotFound
+│   │   │   ├── index.tsx             # / (메인 화면)
+│   │   │   ├── story.$id.tsx         # /story/:id (스토리 상세)
+│   │   │   └── play.$id.tsx          # /play/:id (Play 화면, Story Head Bar 자체 사용)
 │   │   ├── components/
+│   │   │   ├── SiteHeader.tsx        # v0.2.7 신규: UI_SPEC §6.1 글로벌 내비게이션 바
+│   │   │   ├── SessionSidebar.tsx    # v0.2.7 신규: UI_SPEC §6.2 좌측 세션 사이드바
 │   │   │   ├── SceneRenderer.tsx
 │   │   │   ├── TextStreamer.tsx
 │   │   │   ├── SettingsPanel.tsx
@@ -1269,6 +1278,9 @@ VNRPS/
 │   │   │   ├── useAudioQueue.ts
 │   │   │   ├── useSceneStream.ts
 │   │   │   └── useRegenCandidates.ts  # v0.2.3 신규
+│   │   ├── data/                     # v0.2.7 신규: MVP 정적 mock (Phase 1 후반 API 응답으로 교체)
+│   │   │   ├── mockSessions.ts       # UI_SPEC §4.3·§6.2 SessionItem 타입 + 정적 배열
+│   │   │   └── stories.ts            # UI_SPEC §4.4 Story 타입 + 작품 목록
 │   │   └── contexts/
 │   │       └── SettingsContext.tsx
 │   └── public/
@@ -1513,3 +1525,4 @@ PERSONA.md 자체가 .gitignore되므로 변경 이력은 본 부록에 누적.
 | 2026-05-16 | 0.2.4 | **§5.1 폴더 트리 정합성 보정**: `db-agent.md` 추가 (§6.2 표와 정합성 회복)<br>**`docs/` 폴더 구조 추가** (변동성 자료 격리, 옵션 C 절충안):<br>- `docs/handoff/` — 세션 인수인계 누적<br>- `docs/references/` — 외부 참고자료 사본 (OLVT_Master_Context.md, api_v2.py, text_segmentation_method.py)<br>- 핵심 SoT 문서(ARCHITECTURE / API_SPEC / CLAUDE.md / UI_SPEC.md / PERSONA.md)는 루트 직배치 유지<br>**부록 A 페르소나 풀텍스트 외부 분리** (보안·법적·윤리적 사유):<br>- LLM Provider ToS 호환성 (Anthropic / OpenAI / Google jailbreak 패턴 공개 제한)<br>- GitHub Acceptable Use Policy (sexually obscene content private repo도 금지)<br>- 저작권·IP 보호 (사용자 본인 창작물)<br>- Git history 영속성 (한 번 commit되면 사실상 영구 잔존, 처음부터 차단 필수)<br>- 부록 A 본문은 풀텍스트 → 외부 참조 안내로 교체 (181줄 감소)<br>- 페르소나 본체는 `PERSONA.md`로 분리, `.gitignore`로 git 추적 차단<br>- 페르소나 메타 정보(버전·분량·출력 규칙 등)는 부록 A.3에 공개 가능 영역으로 분리<br>- 페르소나 변경 이력은 부록 A.5에 누적 (PERSONA.md 자체가 gitignore이므로)<br>**CLAUDE.md + .claude/agents/ 6종 작성 완료** (2421줄):<br>- backend-agent (api_v2.py 수정 권한 이관), memory-agent, db-agent (스키마 단독 책임), frontend-agent, story-agent (PERSONA.md 본체 수정 권한 명시), integration-agent (api_v2.py 엔드포인트 6종 인벤토리 + health-check 패턴 실측 반영)<br>- Forbidden 9개 항목, escalation A+B 절충안, PR 정책(feat·fix·refactor만), 노션 단독 책임, Github Flow + .gitignore 정책 포함<br>**ARCHITECTURE 총 라인 수**: 1682줄 → 1513줄 (169줄 감소, 페르소나 외부 분리 효과) |
 | 2026-05-17 | 0.2.5 | **UI_SPEC.md v0.1.0 발행 반영**:<br>- §5.1 폴더 트리: `UI_SPEC.md (TBD)` → `UI_SPEC.md (v0.1.0)`<br>- §6.1 Reference Docs: `UI_SPEC.md (TBD)` → `UI_SPEC.md (v0.1.0)`<br>**SPEC.md 작성 예정 명시**:<br>- §5.1 폴더 트리: `SPEC.md (TBD)` → `SPEC.md (TBD, 다음 세션 작성 예정 — 사용자 시나리오 + end-to-end 흐름)`<br>- §6.1 Reference Docs: SPEC.md 명시 추가 (TBD, 다음 세션)<br>**비기능 패치**: 본문 결정·구조 변경 없음. UI_SPEC.md v0.1.0 발행과 SPEC.md 작성 우선순위 합의 반영만 |
 | 2026-05-17 | 0.2.6 | **SPEC.md v0.1.0 발행 반영**:<br>- §5.1 폴더 트리: `SPEC.md (TBD, 다음 세션 작성 예정)` → `SPEC.md (v0.1.0 — 사용자 시나리오 + end-to-end 흐름)`<br>- §6.1 Reference Docs: `SPEC.md (TBD, 다음 세션)` → `SPEC.md (v0.1.0)`<br>**비기능 패치**: 본문 결정·구조 변경 없음. SPEC.md v0.1.0 발행(1055줄, 시나리오 20개) 반영만<br>**SPEC.md 핵심 산출**: 시나리오 분류 9그룹 + 시나리오 20개 (MVP 16 + Should-Have 4 커버) + 매트릭스(스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증항목) + Phase 1 완료 기준 시나리오 매핑 |
+| 2026-05-20 | 0.2.7 | **§5.1 frontend 폴더 트리 정합화** (compliance-agent 자동 수정 항목 인계):<br>**신규 폴더·파일 반영** (PR #3 8단계 + PR #4 SoT 정합화 산출물):<br>- `src/routes/` — UI_SPEC §4.2 파일 기반 라우팅 (`__root.tsx`, `index.tsx`, `story.$id.tsx`, `play.$id.tsx`)<br>- `src/data/` — UI_SPEC §4.3·§4.4 MVP 정적 mock (`mockSessions.ts`, `stories.ts`)<br>- `src/styles.css` — UI_SPEC §3.1 디자인 토큰 1차 SoT (구 `index.css` 리네임)<br>- `src/routeTree.gen.ts` — vite 플러그인 자동 생성 (`.gitignore` 추적 차단)<br>- `components/SiteHeader.tsx` — UI_SPEC §6.1 글로벌 내비게이션 바<br>- `components/SessionSidebar.tsx` — UI_SPEC §6.2 좌측 세션 사이드바<br>**기존 항목 갱신 표기**:<br>- `App.tsx` — RouterProvider 단일 슬림화 (코드 기반 라우팅 제거)<br>- `vite.config.ts` — `@tanstack/router-vite-plugin` (`tanstackRouterGenerator`) 등록<br>**SiteHeader 글로벌 마운트 결정** (compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>- `__root.tsx`에 글로벌 마운트 + `/play/*` 라우트는 `useRouterState` pathname 매치로 hidden (Play는 자체 Story Head Bar 사용)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
