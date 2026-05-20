@@ -13,8 +13,8 @@
  *   재생성: POST /scene/turn/regenerate (SSE)
  *   후보 선택: POST /scene/turn/regenerate/select
  *
- * @tanstack/react-router 코드 기반 라우팅:
- *   Route 객체는 App.tsx에서 정의. 이 파일은 컴포넌트 역할만 수행.
+ * @tanstack/react-router 파일 기반 라우팅 (UI_SPEC §4.2):
+ *   createFileRoute("/play/$id") 사용. Route.useParams()로 파라미터 접근.
  */
 
 import {
@@ -25,7 +25,11 @@ import {
   type KeyboardEvent,
   type ChangeEvent,
 } from "react";
-import { useNavigate, useParams } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
+
+export const Route = createFileRoute("/play/$id")({
+  component: Play,
+});
 import {
   ArrowLeft,
   MoreHorizontal,
@@ -140,9 +144,8 @@ interface SceneStateResponse {
 // ---- 메인 컴포넌트 ----
 
 export default function Play() {
-  // @tanstack/react-router: useParams는 from 옵션 없이도 동작하나,
-  // 타입 안전성을 위해 playRoute에서 createRoute로 정의한 파라미터 사용
-  const { id: storyId = "lana_default" } = useParams({ strict: false });
+  // 파일 기반 라우팅: Route.useParams()로 타입 안전하게 파라미터 접근 (UI_SPEC §4.2)
+  const { id: storyId } = Route.useParams();
   const navigate = useNavigate();
   const { settings, updateSettings } = useSettings();
 
