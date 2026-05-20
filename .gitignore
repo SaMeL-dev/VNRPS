@@ -49,3 +49,6 @@ node_modules/
 dist/
 .venv/
 *.tsbuildinfo
+
+# TanStack Router 자동 생성물 (플러그인이 빌드 시 생성, 수동 편집 금지)
+**/routeTree.gen.ts
