@@ -721,7 +721,8 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 ```
 
 **Center-edge collapse toggle (사멜 변형 사항)**
-- 위치: `absolute top-1/2 -right-3 -translate-y-1/2 z-10`
+- 위치 (펼침): `absolute top-1/2 -right-3 -translate-y-1/2 z-10` (frost-card 본체 기준)
+- 위치 (접힘 — v0.1.2 A안): `fixed top-1/2 left-0 -translate-y-1/2 z-50 hidden md:flex` (본체 미렌더 시 floating 잔존)
 - 모양: `h-8 w-8 rounded-full bg-white shadow-md border border-black/5`
 - 아이콘: 접힘 시 `PanelLeftOpen`, 펼침 시 `PanelLeftClose`
 - 클릭 시: `collapsed` 토글 + `localStorage[storageKey]`에 영속화
@@ -754,11 +755,11 @@ export interface SessionSidebarProps {
 - "+ 새 세션" 클릭: `POST /sessions` (Should-Have) 또는 `POST /scene/branch` 후 자동 전환
 - 세션 아이템 클릭: `<Link to="/play/$id" params={{ id: storyId }}>` + `X-Session-Id` 헤더 자동 부착
 
-**접힘 시 동작**
-- `+ 새 세션` 버튼은 텍스트 숨김, 아이콘만 (`{collapsed ? !px-0 : ""}` + height 40 강제)
-- "최근 세션" 헤더 hidden
-- 세션 아이템 라벨 hidden, 썸네일만 노출 (tooltip으로 제목 표시 — `title={s.title}`)
-- "새 스토리 탐색" 푸터: 아이콘만
+**접힘 시 동작 (A안 — v0.1.2)**
+- 사이드바 본체(`fixed left-0 top-0 z-40 ...`) 전체 미렌더. 컴포넌트가 floating 토글 하나만 반환
+- floating 토글: `fixed top-1/2 left-0 -translate-y-1/2 z-50 hidden md:flex h-8 w-8 rounded-full bg-white shadow-md border border-black/5` (lucide `PanelLeftOpen`, aria-label="사이드바 펼치기")
+- 컨텐츠 영역(`__root.tsx`) 좌측 패딩은 `md:pl-0`으로 동기 전환 (화면 공간 100% 회수)
+- 모바일(<768px): floating 토글까지 함께 hidden (`hidden md:flex`)
 
 **Empty state**
 - sessions가 비어 있고 펼쳐진 상태일 때: `"아직 진행 중인 세션이 없어요. 스토리를 골라 첫 모험을 시작해보세요."` 표시
@@ -1613,6 +1614,9 @@ Tailwind 기본 브레이크포인트 사용:
 - 컨텐츠 영역(`__root.tsx`) 좌측 패딩 동기 전환 명세 신규 (`md:pl-[288px] ↔ md:pl-0`, `SidebarContext` 공유)
 - 9-B 사용자 dispatch에서 A안(본체 hidden + floating 토글)을 채택 결정한 사항 반영
 - v0.1.1에서 누락. A안 채택 결정은 9-B 작업 시점 사용자 명시 → SoT 정합화
+- 보조 정합 (compliance-agent 자동 수정 인계):
+  - "Center-edge collapse toggle" 단락에 펼침/접힘 위치 분기 명세 추가 (펼침 `absolute z-10`, 접힘 `fixed z-50 hidden md:flex`)
+  - "접힘 시 동작" 단락을 A안(본체 미렌더) 기준으로 전면 재작성 (구 명세 — 아이콘만 노출·라벨 hidden·썸네일 tooltip — 폐기)
 
 **§6.8 RegenCompareBar 타입·prop 정합 (9-A compliance-agent 자동 수정)**
 - `RegenCandidate.candidateId` 타입 `string` → `number` (API_SPEC §6.3.12 `candidate_id: int` 정합)

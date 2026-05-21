@@ -1,7 +1,7 @@
 # VNRPS Architecture
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.8 (backend §5.1 폴더 트리 정합화 — `api/` 라우터 분할 반영 + `schemas/regen.py` 통합 정정)
+> **Version:** 0.2.9 (§5.1 frontend 폴더 트리에 `SidebarContext.tsx` 등재 — 9-B 산출물 정합화)
 > **Last Updated:** 2026-05-22
 > **Status:** Architecture Draft (Phase 1: 라나 단일 캐릭터 MVP)
 
@@ -1286,7 +1286,8 @@ VNRPS/
 │   │   │   ├── mockSessions.ts       # UI_SPEC §4.3·§6.2 SessionItem 타입 + 정적 배열
 │   │   │   └── stories.ts            # UI_SPEC §4.4 Story 타입 + 작품 목록
 │   │   └── contexts/
-│   │       └── SettingsContext.tsx
+│   │       ├── SettingsContext.tsx
+│   │       └── SidebarContext.tsx       # v0.2.9 신규: 사이드바 collapsed 전역 공유 (UI_SPEC §6.2 A안)
 │   └── public/
 │
 ├── stories/
@@ -1531,3 +1532,4 @@ PERSONA.md 자체가 .gitignore되므로 변경 이력은 본 부록에 누적.
 | 2026-05-17 | 0.2.6 | **SPEC.md v0.1.0 발행 반영**:<br>- §5.1 폴더 트리: `SPEC.md (TBD, 다음 세션 작성 예정)` → `SPEC.md (v0.1.0 — 사용자 시나리오 + end-to-end 흐름)`<br>- §6.1 Reference Docs: `SPEC.md (TBD, 다음 세션)` → `SPEC.md (v0.1.0)`<br>**비기능 패치**: 본문 결정·구조 변경 없음. SPEC.md v0.1.0 발행(1055줄, 시나리오 20개) 반영만<br>**SPEC.md 핵심 산출**: 시나리오 분류 9그룹 + 시나리오 20개 (MVP 16 + Should-Have 4 커버) + 매트릭스(스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증항목) + Phase 1 완료 기준 시나리오 매핑 |
 | 2026-05-20 | 0.2.7 | **§5.1 frontend 폴더 트리 정합화** (compliance-agent 자동 수정 항목 인계):<br>**신규 폴더·파일 반영** (PR #3 8단계 + PR #4 SoT 정합화 산출물):<br>- `src/routes/` — UI_SPEC §4.2 파일 기반 라우팅 (`__root.tsx`, `index.tsx`, `story.$id.tsx`, `play.$id.tsx`)<br>- `src/data/` — UI_SPEC §4.3·§4.4 MVP 정적 mock (`mockSessions.ts`, `stories.ts`)<br>- `src/styles.css` — UI_SPEC §3.1 디자인 토큰 1차 SoT (구 `index.css` 리네임)<br>- `src/routeTree.gen.ts` — vite 플러그인 자동 생성 (`.gitignore` 추적 차단)<br>- `components/SiteHeader.tsx` — UI_SPEC §6.1 글로벌 내비게이션 바<br>- `components/SessionSidebar.tsx` — UI_SPEC §6.2 좌측 세션 사이드바<br>**기존 항목 갱신 표기**:<br>- `App.tsx` — RouterProvider 단일 슬림화 (코드 기반 라우팅 제거)<br>- `vite.config.ts` — `@tanstack/router-vite-plugin` (`tanstackRouterGenerator`) 등록<br>**SiteHeader 글로벌 마운트 결정** (compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>- `__root.tsx`에 글로벌 마운트 + `/play/*` 라우트는 `useRouterState` pathname 매치로 hidden (Play는 자체 Story Head Bar 사용)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
 | 2026-05-22 | 0.2.8 | **§5.1 backend 폴더 트리 정합화** (9단계-A compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>**신규 항목 반영** (9단계-A Regenerate / Turn Edit / Branch 산출물):<br>- `backend/vnrps/api/` — FastAPI 라우터 분할 폴더 (실구현 정합화)<br>  - `deps.py` — 의존성 주입 (RequestContext, get_services)<br>  - `scene.py` — `/scene/*` (turn, state, regenerate, regenerate/select, branch)<br>  - `turn.py` — `/turn/edit`, `/turn/delete` (v0.2.8 신규 라우터)<br>  - `memory.py` — `/memory/*`<br>**기존 항목 정정**:<br>- `schemas/regen.py` 제거 — 실구현은 `schemas/turn.py`에 통합(Turn 도메인 응집성 우선)<br>- `schemas/turn.py` v0.2.8 갱신 표기: Regenerate / Branch 요청·응답 통합<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 (api/는 사실상 라우터 분할 필수 패턴, schemas는 도메인 응집을 위해 turn.py로 통합 유지) |
+| 2026-05-22 | 0.2.9 | **§5.1 frontend 폴더 트리 정합화** (9단계-B compliance-agent 자동 수정 항목 인계):<br>**신규 항목 반영** (9단계-B SidebarContext 산출물):<br>- `frontend/src/contexts/SidebarContext.tsx` 신규 — 사이드바 `collapsed` 상태 전역 공유 + `localStorage` 영속화 (UI_SPEC §6.2 A안 채택 결과)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
