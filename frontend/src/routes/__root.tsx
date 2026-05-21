@@ -4,6 +4,7 @@
  *
  * 역할:
  *   - SettingsProvider 글로벌 마운트
+ *   - SidebarProvider 글로벌 마운트 (collapsed 상태 공유)
  *   - SessionSidebar 글로벌 마운트 (z-40, 2-column 레이아웃 좌측)
  *   - SiteHeader 글로벌 마운트 (z-50, Play 화면 제외 — UI_SPEC §6.1 "글로벌 내비게이션 바")
  *   - 404 NotFoundComponent 제공
@@ -11,10 +12,17 @@
  * SiteHeader 조건부 hidden 처리:
  *   Play 화면(/play/*)은 자체 Story Head Bar 사용 (UI_SPEC §5.3.3) → SiteHeader hidden
  *   그 외 모든 라우트(/, /story/*, 404)에서 SiteHeader 노출
+ *
+ * 컨텐츠 좌측 여백 동기화 (phase-9b A안):
+ *   펼침: paddingLeft 288px (사이드바 본체 288px)
+ *   접힘: paddingLeft 0 (사이드바 본체 hidden, floating 토글만 잔존 — 공간 점유 없음)
+ *   전환: transition-[padding] duration-300 ease-out (사이드바 expand/collapse 동일 duration)
+ *   모바일(<768px): 패딩 항상 0 (SessionSidebar 자체가 hidden md:flex)
  */
 
 import { createRootRoute, Outlet, useRouterState } from "@tanstack/react-router";
 import { SettingsProvider } from "../contexts/SettingsContext";
+import { SidebarProvider, useSidebar } from "../contexts/SidebarContext";
 import SessionSidebar from "../components/SessionSidebar";
 import SiteHeader from "../components/SiteHeader";
 import { mockSessions } from "../data/mockSessions";
@@ -26,6 +34,32 @@ export const Route = createRootRoute({
   notFoundComponent: NotFoundComponent,
 });
 
+// ---- 컨텐츠 영역: useSidebar()로 패딩 동기화 ----
+// SidebarProvider 내부에 있어야 useSidebar() 호출 가능
+
+function ContentArea({ hideSiteHeader }: { hideSiteHeader: boolean }) {
+  const { collapsed } = useSidebar();
+
+  return (
+    /*
+     * collapsed 상태에 따라 Tailwind 클래스 전환:
+     *   펼침: md:pl-[288px] → 사이드바 288px 폭과 동기화
+     *   접힘: md:pl-0 → 사이드바 본체 hidden이므로 패딩 불필요
+     * 모바일(<768px): md: prefix 없는 기본값은 pl-0 (항상 0)
+     * transition-[padding] duration-300 ease-out — 사이드바 width 전환과 동일 duration
+     */
+    <div
+      className={`transition-[padding] duration-300 ease-out ${
+        collapsed ? "md:pl-0" : "md:pl-[288px]"
+      }`}
+    >
+      {/* SiteHeader 글로벌 마운트 (Play 화면 제외) — UI_SPEC §6.1 */}
+      {!hideSiteHeader && <SiteHeader />}
+      <Outlet />
+    </div>
+  );
+}
+
 function RootComponent() {
   // 현재 라우트 pathname 추출 — Play 화면 SiteHeader hidden 판단용
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -33,16 +67,13 @@ function RootComponent() {
 
   return (
     <SettingsProvider>
-      {/* 2-column 레이아웃: SessionSidebar(fixed, z-40) + 컨텐츠 영역 (UI_SPEC §4.1) */}
-      <SessionSidebar sessions={mockSessions} />
+      <SidebarProvider>
+        {/* 2-column 레이아웃: SessionSidebar(fixed, z-40) + 컨텐츠 영역 (UI_SPEC §4.1) */}
+        <SessionSidebar sessions={mockSessions} />
 
-      {/* 우측 컨텐츠 영역: 사이드바 너비만큼 좌측 여백 (md 이상에서만) */}
-      {/* 사이드바 기본 펼침 288px → md:pl-[288px], 접힘 시 md:pl-16 (9단계 동기화) */}
-      <div className="md:pl-[288px] transition-[padding] duration-300 ease-out">
-        {/* SiteHeader 글로벌 마운트 (Play 화면 제외) — UI_SPEC §6.1 */}
-        {!hideSiteHeader && <SiteHeader />}
-        <Outlet />
-      </div>
+        {/* 우측 컨텐츠 영역: SidebarProvider 내부에서 collapsed 상태 동기화 */}
+        <ContentArea hideSiteHeader={hideSiteHeader} />
+      </SidebarProvider>
     </SettingsProvider>
   );
 }
