@@ -12,7 +12,10 @@ import { MoreHorizontal, RefreshCw, Pencil, Trash2, GitBranch } from "lucide-rea
 interface TurnMenuProps {
   turnId: number;
   role: "narration" | "character" | "user";
+  /** UI_SPEC §6.7: 마지막 LLM 턴에만 Regenerate 항목 노출 */
   isLastLlmTurn: boolean;
+  /** UI_SPEC §6.7 props 명세 — 현재 isLastLlmTurn과 함께 전달되는 보조 플래그 */
+  isLastTurn?: boolean;
   onRegenerate?: () => void;
   onEdit: () => void;
   onDelete: () => void;
@@ -23,6 +26,7 @@ export default function TurnMenu({
   turnId: _turnId,
   role: _role,
   isLastLlmTurn,
+  isLastTurn: _isLastTurn,
   onRegenerate,
   onEdit,
   onDelete,

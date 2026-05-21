@@ -1,4 +1,4 @@
-"""SSE Emitter — API_SPEC §6 SSE 이벤트 16종을 FastAPI StreamingResponse로 송출.
+"""SSE Emitter — API_SPEC §6 SSE 이벤트 17종을 FastAPI StreamingResponse로 송출.
 
 사용법:
     emitter = SSEEmitter()

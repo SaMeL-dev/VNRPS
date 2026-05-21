@@ -73,7 +73,7 @@ export interface MemoryUpdatedPayload {
   entry_id: string;
   action: "added" | "updated" | "promoted" | "deleted";
   title: string;
-  trigger: "scene_end_meta_tag" | "slot_overflow" | "user_edit" | "periodic";
+  trigger: "scene_end_meta_tag" | "slot_overflow" | "user_edit" | "periodic" | "turn_edit" | "turn_delete";
 }
 
 export interface TokenUsagePayload {

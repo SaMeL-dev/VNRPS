@@ -1,7 +1,7 @@
 """요청/응답 모델 — API_SPEC §11.1."""
 
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -17,6 +17,78 @@ class TurnRequest(BaseModel):
     user_input: str = Field(..., min_length=1, max_length=8000)
     overrides: Optional[TurnOverrides] = None
 
+
+# ── Regenerate 요청 모델 (§5.13, §5.14) ──
+
+class RegenerateRequest(BaseModel):
+    """v0.2.0 신규: /scene/turn/regenerate 요청 본문"""
+    overrides: Optional[TurnOverrides] = None
+
+
+class RegenerateSelectRequest(BaseModel):
+    """v0.2.0 신규: /scene/turn/regenerate/select 요청 본문"""
+    turn_id: int
+    candidate_id: int = Field(..., ge=0)
+
+
+# ── Turn 편집/삭제 요청 모델 (§5.15, §5.16) ──
+
+class TurnPatch(BaseModel):
+    """§5.15.2 patch 필드 — 부분 갱신."""
+    user_input: Optional[str] = None
+    assistant_response: Optional[str] = None
+    day: Optional[int] = None
+    time_of_day: Optional[str] = None
+
+
+class TurnEditRequest(BaseModel):
+    """v0.2.0 신규: /turn/edit 요청 본문"""
+    turn_id: int
+    patch: TurnPatch
+
+
+class TurnDeleteRequest(BaseModel):
+    """v0.2.0 신규: /turn/delete 요청 본문"""
+    turn_id: int
+    mode: Literal["single", "cascade"]
+
+
+# ── Branch 요청 모델 (§5.17) ──
+
+class BranchRequest(BaseModel):
+    """v0.2.0 신규: /scene/branch 요청 본문"""
+    from_turn_id: int
+    new_session_title: Optional[str] = None
+
+
+# ── 응답 모델 ──
+
+class RegenerateSelectResponse(BaseModel):
+    """§5.14.3 /scene/turn/regenerate/select 응답"""
+    turn_id: int
+    selected_candidate_id: int
+    text: str
+    switched_at: datetime
+
+
+class TurnEditResponse(BaseModel):
+    """§5.15.3 /turn/edit 응답"""
+    turn_id: int
+    updated_fields: list[str]
+    updated_at: datetime
+    edited_by_user: bool = True
+    memory_resummary: dict[str, Any]
+
+
+class TurnDeleteResponse(BaseModel):
+    """§5.16.3 /turn/delete 응답"""
+    deleted_turn_ids: list[int]
+    deleted_at: datetime
+    memory_resummary: dict[str, Any]
+    cleaned_images: int
+
+
+# ── SceneState 관련 모델 ──
 
 class RegenCandidateView(BaseModel):
     candidate_id: int

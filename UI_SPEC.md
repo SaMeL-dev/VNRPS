@@ -982,7 +982,7 @@ type RegenState = {
 };
 
 type RegenCandidate = {
-  candidateId: string;
+  candidateId: number;
   text: string;                   // 메타 태그 제거된 본문
   images: SceneImage[];
   suggestions: string[];
@@ -1021,8 +1021,9 @@ type RegenCandidate = {
 type RegenCompareBarProps = {
   candidates: RegenCandidate[];
   activeIndex: number;
+  isGenerating: boolean;          // 새 후보 생성 중 표시 플래그
   onChangeIndex: (i: number) => void;
-  onSelect: (candidateId: string) => void;
+  onSelect: (candidateId: number) => void;
   onClose: () => void;
 };
 ```
@@ -1367,7 +1368,7 @@ type SettingsContextValue = {
 
 ## 7. SSE 이벤트 ↔ 컴포넌트 매핑
 
-API_SPEC.md §6.3의 SSE 이벤트 16종을 프론트 컴포넌트 동작에 매핑.
+API_SPEC.md §6.3의 SSE 이벤트 17종을 프론트 컴포넌트 동작에 매핑.
 
 ### 7.1 정상 턴 이벤트 (9종)
 

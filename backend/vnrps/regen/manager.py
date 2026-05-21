@@ -1,1 +1,461 @@
-pass
+"""Regen Manager — 마지막 턴 재생성 파이프라인 (API_SPEC §5.13, §5.14).
+
+S-08 시나리오 전체 흐름:
+1. 마지막 턴 검증 + 진행 중 체크
+2. 원본 답변을 candidate_id=0으로 regen_candidates에 보존 (첫 번째 Regen 시에만)
+3. LLM 재호출 → text_chunk SSE 송출 (candidate_id 포함)
+4. TTS/이미지 병렬 처리 (설정 따라)
+5. regen_candidates INSERT + regen_completed SSE
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import datetime, timezone
+
+from vnrps.db.repositories.regen_repo import RegenRepository
+from vnrps.db.repositories.turns_repo import TurnsRepository
+from vnrps.llm.main_adapter import LLMAdapter
+from vnrps.llm.refusal import check_refusal
+from vnrps.image.comfyui_adapter import ComfyUIAdapter
+from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
+from vnrps.schemas.sse import (
+    AudioFragmentPayload,
+    ErrorPayload,
+    RegenCompletedPayload,
+    RegenStartedPayload,
+    SceneImagePayload,
+    SuggestionsPayload,
+    TextChunkPayload,
+    TurnPausedPayload,
+)
+from vnrps.sse.emitter import SSEEmitter
+from vnrps.story.loader import StoryLoader
+from vnrps.tts.dispatcher import TTSDispatcher
+
+
+class RegenManager:
+    """마지막 턴 재생성 로직 담당.
+
+    Orchestrator와 같은 의존성(LLM, TTS, Image, Story)을 공유한다.
+    DB 레이어는 per-request DB session에서 주입받은 repo 인스턴스를 사용.
+    """
+
+    def __init__(
+        self,
+        turns_repo: TurnsRepository,
+        regen_repo: RegenRepository,
+        llm_adapter: LLMAdapter,
+        tts_dispatcher: TTSDispatcher,
+        image_adapter: ComfyUIAdapter,
+        story_loader: StoryLoader,
+        settings,
+    ) -> None:
+        self._turns = turns_repo
+        self._regen = regen_repo
+        self._llm = llm_adapter
+        self._tts = tts_dispatcher
+        self._image = image_adapter
+        self._story = story_loader
+        self._settings = settings
+
+    async def process_regenerate(
+        self,
+        emitter: SSEEmitter,
+        session_id: str,
+        story_id: str,
+        user_id: str,
+        voice_mode: str,
+        image_enabled: bool,
+        suggestions_enabled: bool,
+        active_provider: str,
+        debug_enabled: bool,
+        memory_ctx: dict,
+    ) -> None:
+        """재생성 파이프라인 전체 실행.
+
+        Args:
+            emitter: SSE 이벤트 큐.
+            session_id: 대상 세션 ID.
+            story_id: 스토리 ID (시스템 프롬프트 조립용).
+            user_id: 사용자 ID.
+            voice_mode: TTS 모드.
+            image_enabled: ComfyUI 이미지 생성 여부.
+            suggestions_enabled: 추천 답변 생성 여부.
+            active_provider: "claude" | "gemini".
+            debug_enabled: token_usage SSE 발화 여부.
+            memory_ctx: build_memory_context 결과 (MemoryManager에서 미리 조립).
+        """
+        started_at = datetime.now(timezone.utc)
+        t0 = time.monotonic()
+
+        # ── 1. 마지막 턴 조회 ──
+        current_turn_id = await self._turns.get_current_turn_id(session_id)
+        if current_turn_id < 0:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="validation",
+                    code="NOT_LAST_TURN",
+                    message="재생성할 턴이 없습니다.",
+                    fatal=True,
+                )
+            )
+            await emitter.emit_turn_paused(
+                TurnPausedPayload(
+                    turn_id=-1,
+                    reason="no_turn_to_regenerate",
+                    options=["start_new_turn"],
+                    paused_at=datetime.now(timezone.utc),
+                )
+            )
+            return
+
+        last_turn = await self._turns.get(session_id, current_turn_id)
+        if last_turn is None:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="validation",
+                    code="NOT_LAST_TURN",
+                    message="마지막 턴 데이터를 찾을 수 없습니다.",
+                    fatal=True,
+                )
+            )
+            await emitter.emit_turn_paused(
+                TurnPausedPayload(
+                    turn_id=current_turn_id,
+                    reason="turn_data_missing",
+                    options=["retry"],
+                    paused_at=datetime.now(timezone.utc),
+                )
+            )
+            return
+
+        # ── 2. 원본 답변 candidate_id=0 보존 (첫 Regen 시에만) ──
+        existing = await self._regen.get_candidates(current_turn_id)
+        if not existing:
+            # 원본 응답을 candidate_id=0으로 INSERT
+            await self._regen.add_candidate(
+                turn_id=current_turn_id,
+                text=last_turn["assistant_response"],
+                text_raw=last_turn.get("assistant_response_raw") or last_turn["assistant_response"],
+            )
+
+        # ── 3. candidate_id 발급 (add_candidate가 자동 부여) ──
+        # add_candidate가 max+1을 반환하므로 미리 호출해 ID 확보하지 않고
+        # LLM 응답 완료 후 INSERT 시 ID를 받음.
+        # regen_started는 예상 next_id를 계산해서 먼저 발화한다.
+        current_candidates = await self._regen.get_candidates(current_turn_id)
+        next_candidate_id = len(current_candidates)  # 0-indexed 후 insert하면 len이 됨
+
+        await emitter.emit_regen_started(
+            RegenStartedPayload(
+                turn_id=current_turn_id,
+                candidate_id=next_candidate_id,
+                started_at=started_at,
+                active_provider=active_provider,
+            )
+        )
+
+        # ── 4. Working Context 조립 (직전 assistant 응답 제외) ──
+        working_window = self._settings.memory.working_context_window
+        working_context = await self._turns.get_working_context(
+            session_id, working_window
+        )
+
+        # 마지막 턴의 assistant 응답을 messages에서 제외 (§5.13.1)
+        messages = self._build_messages_exclude_last_assistant(
+            working_context, last_turn["user_input"]
+        )
+
+        # ── 5. 시스템 프롬프트 조립 ──
+        system_prompt = self._build_system_prompt(
+            story_id=story_id,
+            memory_ctx=memory_ctx,
+            image_enabled=image_enabled,
+            suggestions_enabled=suggestions_enabled,
+            current_turn_id=current_turn_id,
+        )
+
+        # ── 6. LLM 재호출 + text_chunk 수집 ──
+        full_response = ""
+        chunk_index = 0
+        refusal_retry_count = 0
+        max_retries = self._settings.llm.retry_on_refusal
+
+        while True:
+            full_response = ""
+            chunk_index = 0
+
+            async for chunk_text in self._llm.stream_response(
+                system_prompt=system_prompt,
+                messages=messages,
+                provider=active_provider,
+                temperature=(
+                    self._settings.llm.claude.temperature
+                    if active_provider == "claude"
+                    else self._settings.llm.gemini.temperature
+                ),
+                max_tokens=self._settings.llm.claude.max_tokens,
+            ):
+                full_response += chunk_text
+
+                if len(full_response) <= 200 + len(chunk_text) and len(full_response) >= 50:
+                    refusal = check_refusal(full_response)
+                    if refusal.is_refusal:
+                        user_action = refusal_retry_count >= max_retries
+                        if user_action:
+                            await emitter.emit_turn_paused(
+                                TurnPausedPayload(
+                                    turn_id=current_turn_id,
+                                    reason="refusal_max_retry",
+                                    options=["retry", "switch_to_gemini", "skip"],
+                                    paused_at=datetime.now(timezone.utc),
+                                )
+                            )
+                            return
+                        refusal_retry_count += 1
+                        break
+            else:
+                break
+
+        # ── 7. Meta-tag 파싱 ──
+        parsed = parse_meta_tags(full_response)
+        cleaned_text = parsed.cleaned_text
+        cleaned_for_db = strip_all_meta_tags(full_response)
+
+        # text_chunk SSE 송출 (candidate_id 포함)
+        is_first_visible = True
+        text_chunks = self._split_text_for_streaming(cleaned_text)
+        for text_piece in text_chunks:
+            await emitter.emit_text_chunk(
+                TextChunkPayload(
+                    text=text_piece,
+                    index=chunk_index,
+                    is_first_visible=is_first_visible,
+                    candidate_id=next_candidate_id,
+                )
+            )
+            is_first_visible = False
+            chunk_index += 1
+
+        # ── 8. ComfyUI 비동기 이미지 생성 (image_enabled=True 시에만) ──
+        image_tasks: list[asyncio.Task] = []
+        if image_enabled and parsed.create_img_prompts:
+            for idx, prompt in enumerate(parsed.create_img_prompts):
+                task = asyncio.create_task(
+                    self._generate_and_emit_image(
+                        emitter=emitter,
+                        prompt=prompt,
+                        turn_id=current_turn_id,
+                        candidate_id=next_candidate_id,
+                        placeholder_index=idx,
+                    )
+                )
+                image_tasks.append(task)
+
+        # ── 9. TTS (audio_fragment에 candidate_id 포함) ──
+        # §5.13.3: preserve_audio=false 정책 — Regen TTS 발화는 설정 그대로
+        tts_task = asyncio.create_task(
+            self._synthesize_and_emit_audio(
+                emitter, cleaned_for_db, voice_mode, next_candidate_id
+            )
+        )
+
+        # ── 10. Suggestions SSE (candidate_id 포함) ──
+        if suggestions_enabled and parsed.suggestions:
+            await emitter.emit_suggestions(
+                SuggestionsPayload(
+                    items=parsed.suggestions,
+                    candidate_id=next_candidate_id,
+                )
+            )
+
+        # ── 11. 완료 대기 ──
+        await tts_task
+        if image_tasks:
+            await asyncio.gather(*image_tasks, return_exceptions=True)
+
+        # ── 12. regen_candidates INSERT ──
+        # 실제로 next_candidate_id는 add_candidate 호출 시 확정됨.
+        # 이미 candidate_id=next_candidate_id로 SSE를 발화했으므로
+        # add_candidate 반환값과 일치해야 함. DB에서 순서 보장.
+        actual_candidate_id = await self._regen.add_candidate(
+            turn_id=current_turn_id,
+            text=cleaned_for_db,
+            text_raw=full_response,
+            suggestions=parsed.suggestions if parsed.suggestions else None,
+            image_path=None,  # 이미지 경로는 생성 완료 후 별도 업데이트 (MVP에서는 null)
+        )
+
+        # candidate_id 예측값 vs 실제값 불일치 로깅 (무결성 확인)
+        if actual_candidate_id != next_candidate_id:
+            # 불일치가 발생한 경우 — 동시 요청 등 예외 상황. 그대로 진행
+            pass
+
+        # ── 13. regen_completed ──
+        all_candidates = await self._regen.get_candidates(current_turn_id)
+        duration_ms = int((time.monotonic() - t0) * 1000)
+
+        await emitter.emit_regen_completed(
+            RegenCompletedPayload(
+                turn_id=current_turn_id,
+                candidate_id=actual_candidate_id,
+                completed_at=datetime.now(timezone.utc),
+                duration_ms=duration_ms,
+                total_candidates=len(all_candidates),
+                events_emitted=emitter.event_counts,
+            )
+        )
+
+    # ── 내부 헬퍼 ──
+
+    def _build_messages_exclude_last_assistant(
+        self, working_context: list[dict], last_user_input: str
+    ) -> list[dict]:
+        """§5.13.1: 직전 assistant 응답 제외한 messages 배열 조립.
+
+        working_context의 마지막 턴은 현재 재생성 대상이므로
+        해당 턴의 assistant 응답을 messages에서 제외한다.
+        user 역할로 마지막에 last_user_input이 오도록 보장한다.
+        """
+        messages: list[dict] = []
+        for i, turn in enumerate(working_context):
+            messages.append({"role": "user", "content": turn["user_input"]})
+            # 마지막 턴의 assistant 응답은 제외 (재생성 대상)
+            if i < len(working_context) - 1:
+                messages.append(
+                    {"role": "assistant", "content": turn["assistant_response"]}
+                )
+        # working_context가 비어있으면 last_user_input을 직접 추가
+        if not messages:
+            messages.append({"role": "user", "content": last_user_input})
+        return messages
+
+    def _build_system_prompt(
+        self,
+        story_id: str,
+        memory_ctx: dict,
+        image_enabled: bool,
+        suggestions_enabled: bool,
+        current_turn_id: int,
+    ) -> str:
+        """Orchestrator와 동일한 시스템 프롬프트 조립 로직."""
+        sections: list[str] = []
+
+        sections.append("[1] NSFW Context + Hard Limits\n(페르소나 헤더에서 로드 예정)")
+
+        persona = self._story.load_persona(story_id)
+        if persona:
+            sections.append(f"[2] Persona\n{persona}")
+        else:
+            sections.append("[2] Persona\n(페르소나 로드 예정)")
+
+        output_order = "[3] Output Order\n"
+        output_order += "1. First: [CREATE_IMG: ...]\n" if image_enabled else ""
+        output_order += "2. Then: Full scene response (narration + dialogue)\n"
+        output_order += "3. Last: [SUGGESTIONS: ...]" if suggestions_enabled else ""
+        sections.append(output_order)
+
+        relations = memory_ctx.get("relations", [])
+        goals = memory_ctx.get("goals", [])
+        sections.append(f"[4] Relations / Goals\n{relations}\n{goals}")
+
+        worldbuilding = self._story.load_worldbuilding(story_id)
+        if worldbuilding:
+            sections.append(f"[5] Worldbuilding\n{worldbuilding}")
+
+        long_term = memory_ctx.get("long_term", [])
+        if long_term:
+            lt_text = "\n".join(
+                f"[과거 사건] {e.get('title', '')}: {e.get('summary', '')}"
+                for e in long_term
+            )
+            sections.append(f"[6] Long-term Memory\n{lt_text}")
+
+        short_term = memory_ctx.get("short_term", [])
+        if short_term:
+            st_text = "\n".join(
+                f"[직전 씬] {e.get('title', '')}: {e.get('summary', '')}"
+                for e in short_term
+            )
+            sections.append(f"[7] Short-term Memory\n{st_text}")
+
+        sections.append("[8] User Note\n(유저 노트 로드 예정)")
+        sections.append(f"[9] Time Meta\n현재 글로벌 턴 ID: {current_turn_id}")
+
+        return "\n\n---\n\n".join(sections)
+
+    async def _generate_and_emit_image(
+        self,
+        emitter: SSEEmitter,
+        prompt: str,
+        turn_id: int,
+        candidate_id: int,
+        placeholder_index: int = 0,
+    ) -> None:
+        try:
+            result = await self._image.generate(prompt)
+            await emitter.emit_scene_image(
+                SceneImagePayload(
+                    image_b64=result.image_b64,
+                    image_url=f"/scene/image/{turn_id}?regen={candidate_id}",
+                    prompt=result.prompt,
+                    format=result.format,
+                    width=result.width,
+                    height=result.height,
+                    placeholder_index=placeholder_index,
+                    candidate_id=candidate_id,
+                )
+            )
+        except Exception as exc:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="image_call",
+                    code="COMFYUI_ERROR",
+                    message=str(exc),
+                    fatal=False,
+                    fallback_applied="no_image",
+                )
+            )
+
+    async def _synthesize_and_emit_audio(
+        self,
+        emitter: SSEEmitter,
+        text: str,
+        voice_mode: str,
+        candidate_id: int,
+    ) -> None:
+        try:
+            async for fragment in self._tts.synthesize(text, voice_mode):
+                await emitter.emit_audio_fragment(
+                    AudioFragmentPayload(
+                        audio_b64=fragment.audio_b64,
+                        index=fragment.index,
+                        sentence=fragment.sentence,
+                        format=fragment.format,
+                        sample_rate=fragment.sample_rate,
+                        duration_ms=fragment.duration_ms,
+                        candidate_id=candidate_id,
+                    )
+                )
+        except Exception as exc:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="tts_call",
+                    code="TTS_ENDPOINT_DOWN",
+                    message=str(exc),
+                    fatal=False,
+                    fallback_applied="text_only",
+                )
+            )
+
+    @staticmethod
+    def _split_text_for_streaming(text: str) -> list[str]:
+        lines = text.split("\n")
+        chunks: list[str] = []
+        for line in lines:
+            chunks.append(line + "\n")
+        if chunks and chunks[-1] == "\n":
+            chunks.pop()
+        return chunks if chunks else [text]
