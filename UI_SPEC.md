@@ -1,8 +1,8 @@
 # VNRPS UI Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.1 (정합성 보정)
-> **Last Updated:** 2026-05-18
+> **Version:** 0.1.2 (§6.2 접힘 모드 SoT 갱신 + 9-A compliance 정합 보정 누락분 기록)
+> **Last Updated:** 2026-05-22
 > **참조 문서:** `ARCHITECTURE.md` (§3.1, §4.13~4.15), `API_SPEC.md` (§5, §6), `DESIGN.md` (Portal Style Reference)
 > **베이스 자산:** `vnrps-template.zip` (사멜 직접 정리본, Lovable 생성)
 
@@ -692,8 +692,10 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 **시각**
 - 컨테이너: `fixed left-0 top-0 z-40 h-screen p-3 hidden md:flex flex-col`
   - 펼침 width: 288px
-  - 접힘 width: 64px
-  - 전환: `transition-[width] duration-300 ease-out`
+  - 접힘 width: 0 (사이드바 본체 완전 hidden, 화면 공간 회수)  ← v0.1.2 갱신 (구 64px)
+  - 전환: `transition-[width] duration-300 ease-out` + 본체 opacity·display 동기 전환
+- 접힘 시 floating 토글 버튼만 잔존: `fixed top-1/2 left-0 -translate-y-1/2 z-50 hidden md:flex` (lucide `PanelLeftOpen` 아이콘, aria-label="사이드바 펼치기")
+- 컨텐츠 영역(`__root.tsx`) 좌측 패딩: 펼침 `md:pl-[288px]` ↔ 접힘 `md:pl-0` 동기 전환 (`SidebarContext` `collapsed` 상태 공유 + `transition-[padding] duration-300 ease-out`)
 - 본체: `frost-card relative flex h-full flex-col` + `borderRadius: 22`
 
 **구조 (위에서 아래로)**
@@ -1603,6 +1605,23 @@ Tailwind 기본 브레이크포인트 사용:
 - 수정 1 — §7 헤더 카운트 (L1370) §6.2 → §6.3, 이벤트 16종 -> 17종
 - 수정 2 — §7.2 헤더 (L1386) 7.2 Regenerate 이벤트 (3종) -> (신규 2종 + 재사용 4종)
 - 수정 3 — §7.4 헤더 + error 행 추가 (L1405~L1410) | `error` |
+
+### v0.1.2 (2026-05-22) — §6.2 접힘 모드 SoT 갱신 + 9-A compliance 보정 누락분 기록
+**§6.2 SessionSidebar 접힘 모드 갱신 (9-B 산출물 정합화)**
+- 컨테이너 접힘 width: `64px` → `0` (본체 완전 hidden + 화면 공간 회수)
+- 접힘 시 floating 토글 명세 신규 (`fixed top-1/2 left-0 -translate-y-1/2 z-50`, lucide `PanelLeftOpen`, aria-label)
+- 컨텐츠 영역(`__root.tsx`) 좌측 패딩 동기 전환 명세 신규 (`md:pl-[288px] ↔ md:pl-0`, `SidebarContext` 공유)
+- 9-B 사용자 dispatch에서 A안(본체 hidden + floating 토글)을 채택 결정한 사항 반영
+- v0.1.1에서 누락. A안 채택 결정은 9-B 작업 시점 사용자 명시 → SoT 정합화
+
+**§6.8 RegenCompareBar 타입·prop 정합 (9-A compliance-agent 자동 수정)**
+- `RegenCandidate.candidateId` 타입 `string` → `number` (API_SPEC §6.3.12 `candidate_id: int` 정합)
+- `RegenCompareBarProps.onSelect` 시그니처 `(candidateId: string)` → `(candidateId: number)`
+- `RegenCompareBarProps`에 `isGenerating: boolean` 명시 추가 (실구현 사용 중이었으나 명세 누락)
+
+**§7 SSE 이벤트 카운트 정정 (9-A compliance-agent 자동 수정)**
+- L1370 본문 "이벤트 16종" → "17종" (API_SPEC §6.2 정상 9 + Regen 2 + Branch 3 + 보조 3 = 17종 정합)
+- 비고: v0.1.1 변경 이력에 L1370 정정 항목이 기록되어 있었으나 본문은 미반영 상태였음. 본 패치에서 본문 정합화 완료
 
 ### 향후 변경 예정 (Phase 1 후반 ~ Should-Have)
 
