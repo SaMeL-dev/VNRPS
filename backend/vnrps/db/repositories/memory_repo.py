@@ -213,6 +213,7 @@ class MemoryRepository:
     async def copy_all(
         self, source_session_id: str, target_session_id: str, tier: str
     ) -> int:
+        """동일 DB 내 복사. tier 한 계층만 처리."""
         model = self._get_model(tier)
         stmt = select(model).where(model.session_id == source_session_id)
         result = await self._session.execute(stmt)
@@ -227,6 +228,47 @@ class MemoryRepository:
 
         await self._session.flush()
         return count
+
+    async def copy_across_db(
+        self,
+        target_session: AsyncSession,
+        source_session_id: str,
+        target_session_id: str,
+    ) -> dict[str, int]:
+        """크로스-DB 복사 전용 (branch/manager.py 사용).
+
+        현재 repo가 바인딩된 DB(부모 세션)에서 메모리 4계층
+        (short_term, long_term, relations, goals) 전체를 읽어
+        target_session이 가리키는 별개의 DB에 INSERT한다.
+
+        - target_session.commit()은 호출자가 책임진다.
+        - 각 계층 flush 후 다음 계층 진행.
+
+        Args:
+            target_session: 새 DB에 연결된 AsyncSession (호출자가 관리).
+            source_session_id: 부모 세션 ID (현재 repo가 바인딩된 DB 기준).
+            target_session_id: 새 세션 ID (새 DB에 삽입될 session_id 값).
+
+        Returns:
+            dict[str, int]: 계층별 복사 행 수.
+              예: {"short_term": 4, "long_term": 2, "relations": 1, "goals": 2}
+        """
+        counts: dict[str, int] = {}
+
+        for tier, model in _TIER_MODEL.items():
+            stmt = select(model).where(model.session_id == source_session_id)
+            result = await self._session.execute(stmt)
+            rows = result.scalars().all()
+
+            for row in rows:
+                data = {c.name: getattr(row, c.name) for c in model.__table__.columns}
+                data["session_id"] = target_session_id
+                target_session.add(model(**data))
+
+            await target_session.flush()
+            counts[tier] = len(rows)
+
+        return counts
 
     # ── internal helpers ──
 

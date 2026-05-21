@@ -1,24 +1,31 @@
-"""Scene API — GET /scene/state + POST /scene/turn.
+"""Scene API — GET /scene/state + POST /scene/turn + Regen + Branch.
 
-API_SPEC §5.1, §5.2 / SPEC.md S-01 step 4~7, S-02 step 3~17, S-09.
+API_SPEC §5.1, §5.2, §5.13, §5.14, §5.17 / SPEC.md S-01, S-02, S-08, S-09, S-13.
 """
 
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from vnrps.api.deps import RequestContext, get_services, parse_headers
+from vnrps.branch.manager import BranchManager
 from vnrps.db.repositories.memory_repo import MemoryRepository
 from vnrps.db.repositories.regen_repo import RegenRepository
 from vnrps.db.repositories.sessions_repo import SessionsRepository
 from vnrps.db.repositories.turns_repo import TurnsRepository
 from vnrps.orchestrator import Orchestrator
-from vnrps.schemas.sse import ErrorPayload, TurnPausedPayload
+from vnrps.regen.manager import RegenManager
+from vnrps.schemas.sse import BranchFailedPayload, ErrorPayload, TurnPausedPayload
 from vnrps.schemas.turn import (
+    BranchRequest,
     RegenCandidateView,
+    RegenerateRequest,
+    RegenerateSelectRequest,
+    RegenerateSelectResponse,
     RegenState,
     SceneState,
     SessionMeta,
@@ -244,6 +251,341 @@ async def post_scene_turn(
 
     asyncio.create_task(_run_turn())
 
+    return emitter.streaming_response()
+
+
+# ────────────────────────────────────────────
+# POST /scene/turn/regenerate  (§5.13 + S-08)
+# ────────────────────────────────────────────
+
+@router.post("/turn/regenerate")
+async def post_scene_turn_regenerate(
+    body: RegenerateRequest,
+    ctx: RequestContext = Depends(parse_headers),
+):
+    """마지막 턴 LLM 응답 재생성 — SSE 스트림.
+
+    §5.13.4 에러 케이스:
+    - 마지막 턴이 없음: 400 NOT_LAST_TURN
+    - 진행 중인 턴: 409 TURN_IN_PROGRESS
+    """
+    svc = get_services()
+    settings = svc.settings_manager.settings
+
+    # §5.1.5 동시 요청 차단
+    if ctx.session_id in _active_sessions:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": "TURN_IN_PROGRESS",
+                    "stage": "validation",
+                    "message": "이전 턴이 아직 진행 중입니다.",
+                    "details": {"operation": "regenerate"},
+                }
+            },
+        )
+
+    # 오버라이드 적용
+    overrides = body.overrides
+    voice_mode = (
+        overrides.voice_mode if overrides and overrides.voice_mode else settings.tts.voice_mode
+    )
+    image_enabled = (
+        overrides.image_enabled if overrides and overrides.image_enabled is not None
+        else settings.image.enabled
+    )
+    suggestions_enabled = (
+        overrides.suggestions_enabled
+        if overrides and overrides.suggestions_enabled is not None
+        else settings.suggestions.enabled
+    )
+    active_provider = (
+        overrides.active_provider if overrides and overrides.active_provider
+        else settings.llm.active_provider
+    )
+
+    factory = await svc.get_db_session_factory(ctx.story_id, ctx.user_id, ctx.session_id)
+    emitter = SSEEmitter()
+
+    async def _run_regen():
+        _active_sessions.add(ctx.session_id)
+        try:
+            async with factory() as db:
+                turns_repo = TurnsRepository(db)
+                regen_repo = RegenRepository(db)
+                memory_repo = MemoryRepository(db)
+
+                # 마지막 턴 존재 여부 검증
+                current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
+                if current_turn_id < 0:
+                    await emitter.emit_error(
+                        ErrorPayload(
+                            stage="validation",
+                            code="NOT_LAST_TURN",
+                            message="재생성할 턴이 없습니다.",
+                            fatal=True,
+                        )
+                    )
+                    await emitter.emit_turn_paused(
+                        TurnPausedPayload(
+                            turn_id=-1,
+                            reason="no_turn_to_regenerate",
+                            options=["start_new_turn"],
+                            paused_at=datetime.now(timezone.utc),
+                        )
+                    )
+                    return
+
+                memory_manager = svc.get_memory_manager(
+                    story_id=ctx.story_id,
+                    user_id=ctx.user_id,
+                    session_id=ctx.session_id,
+                    memory_repo=memory_repo,
+                    turns_repo=turns_repo,
+                )
+
+                # working_context 기반 memory_ctx 조립
+                working_window = settings.memory.working_context_window
+                working_context = await turns_repo.get_working_context(
+                    ctx.session_id, working_window
+                )
+                # 마지막 user_input 조회 (memory_ctx 조립에 사용)
+                last_turn = await turns_repo.get(ctx.session_id, current_turn_id)
+                last_user_input = last_turn["user_input"] if last_turn else ""
+
+                memory_ctx = await memory_manager.build_memory_context(
+                    session_id=ctx.session_id,
+                    user_input=last_user_input,
+                    working_context=working_context,
+                )
+
+                regen_manager = RegenManager(
+                    turns_repo=turns_repo,
+                    regen_repo=regen_repo,
+                    llm_adapter=svc.llm_adapter,
+                    tts_dispatcher=svc.tts_dispatcher,
+                    image_adapter=svc.image_adapter,
+                    story_loader=svc.story_loader,
+                    settings=settings,
+                )
+
+                await regen_manager.process_regenerate(
+                    emitter=emitter,
+                    session_id=ctx.session_id,
+                    story_id=ctx.story_id,
+                    user_id=ctx.user_id,
+                    voice_mode=voice_mode,
+                    image_enabled=image_enabled,
+                    suggestions_enabled=suggestions_enabled,
+                    active_provider=active_provider,
+                    debug_enabled=settings.debug.enabled,
+                    memory_ctx=memory_ctx,
+                )
+
+                await db.commit()
+
+        except Exception:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="internal",
+                    code="INTERNAL_ERROR",
+                    message="재생성 처리 중 내부 오류가 발생했습니다.",
+                    fatal=True,
+                )
+            )
+            await emitter.emit_turn_paused(
+                TurnPausedPayload(
+                    turn_id=-1,
+                    reason="internal_error",
+                    options=["retry"],
+                    paused_at=datetime.now(timezone.utc),
+                )
+            )
+        finally:
+            _active_sessions.discard(ctx.session_id)
+
+    asyncio.create_task(_run_regen())
+    return emitter.streaming_response()
+
+
+# ────────────────────────────────────────────
+# POST /scene/turn/regenerate/select  (§5.14)
+# ────────────────────────────────────────────
+
+@router.post("/turn/regenerate/select")
+async def post_scene_turn_regenerate_select(
+    body: RegenerateSelectRequest,
+    ctx: RequestContext = Depends(parse_headers),
+) -> RegenerateSelectResponse:
+    """Regen 후보 선택 — 정착은 다음 턴 진입 시 cleanup에서 처리.
+
+    §5.14.4: selected=true 마킹만. turns 테이블 갱신은 미발생.
+    """
+    svc = get_services()
+    factory = await svc.get_db_session_factory(ctx.story_id, ctx.user_id, ctx.session_id)
+
+    async with factory() as db:
+        regen_repo = RegenRepository(db)
+        turns_repo = TurnsRepository(db)
+
+        # 마지막 턴 검증
+        current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
+        if body.turn_id != current_turn_id:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "code": "NOT_LAST_TURN",
+                        "stage": "validation",
+                        "message": "마지막 턴만 후보 선택이 가능합니다.",
+                    }
+                },
+            )
+
+        # 후보 존재 여부 확인
+        candidates = await regen_repo.get_candidates(body.turn_id)
+        if not candidates:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "code": "NO_CANDIDATES",
+                        "stage": "validation",
+                        "message": "재생성 후보 풀이 비어 있습니다.",
+                    }
+                },
+            )
+
+        # candidate_id 유효성 확인
+        candidate_map = {c["candidate_id"]: c for c in candidates}
+        if body.candidate_id not in candidate_map:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "code": "CANDIDATE_NOT_FOUND",
+                        "stage": "validation",
+                        "message": f"candidate_id={body.candidate_id}를 찾을 수 없습니다.",
+                    }
+                },
+            )
+
+        # selected 마킹
+        try:
+            await regen_repo.select(body.turn_id, body.candidate_id)
+        except ValueError as e:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "code": "CANDIDATE_NOT_FOUND",
+                        "stage": "validation",
+                        "message": str(e),
+                    }
+                },
+            )
+
+        await db.commit()
+
+        selected = candidate_map[body.candidate_id]
+
+    return RegenerateSelectResponse(
+        turn_id=body.turn_id,
+        selected_candidate_id=body.candidate_id,
+        text=selected["text"],
+        switched_at=datetime.now(timezone.utc),
+    )
+
+
+# ────────────────────────────────────────────
+# POST /scene/branch  (§5.17 + S-13)
+# ────────────────────────────────────────────
+
+@router.post("/branch")
+async def post_scene_branch(
+    body: BranchRequest,
+    ctx: RequestContext = Depends(parse_headers),
+):
+    """분기 세션 생성 — SSE 스트림.
+
+    §5.17.7 에러 케이스:
+    - from_turn_id 미존재: 404 TURN_NOT_FOUND (branch_failed SSE)
+    - 디스크 공간 부족 등: branch_failed SSE + cleanup
+    """
+    svc = get_services()
+    settings = svc.settings_manager.settings
+
+    # §5.1.5 동시 요청 차단
+    if ctx.session_id in _active_sessions:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": {
+                    "code": "TURN_IN_PROGRESS",
+                    "stage": "validation",
+                    "message": "이전 작업이 아직 진행 중입니다.",
+                    "details": {"operation": "branch"},
+                }
+            },
+        )
+
+    factory = await svc.get_db_session_factory(ctx.story_id, ctx.user_id, ctx.session_id)
+    emitter = SSEEmitter()
+
+    async def _run_branch():
+        _active_sessions.add(ctx.session_id)
+        try:
+            async with factory() as db:
+                turns_repo = TurnsRepository(db)
+                memory_repo = MemoryRepository(db)
+                sessions_repo = SessionsRepository(db)
+
+                stories_base = Path("stories")
+                db_template = settings.db.sqlite_path_template
+
+                branch_manager = BranchManager(
+                    parent_turns_repo=turns_repo,
+                    parent_memory_repo=memory_repo,
+                    parent_sessions_repo=sessions_repo,
+                    stories_base_dir=stories_base,
+                    db_path_template=db_template,
+                )
+
+                await branch_manager.process_branch(
+                    emitter=emitter,
+                    story_id=ctx.story_id,
+                    user_id=ctx.user_id,
+                    parent_session_id=ctx.session_id,
+                    from_turn_id=body.from_turn_id,
+                    new_session_title=body.new_session_title,
+                )
+
+                await db.commit()
+
+        except Exception:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="branch",
+                    code="INTERNAL_ERROR",
+                    message="분기 생성 중 내부 오류가 발생했습니다.",
+                    fatal=True,
+                )
+            )
+            await emitter.emit_branch_failed(
+                BranchFailedPayload(
+                    new_session_id="",
+                    failed_stage="internal",
+                    code="INTERNAL_ERROR",
+                    message="분기 생성 중 예상치 못한 오류가 발생했습니다.",
+                    rolled_back=False,
+                    failed_at=datetime.now(timezone.utc),
+                )
+            )
+        finally:
+            _active_sessions.discard(ctx.session_id)
+
+    asyncio.create_task(_run_branch())
     return emitter.streaming_response()
 
 

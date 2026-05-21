@@ -7,6 +7,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vnrps.db.models import Turn
 
 
+# ──────────────────────────────────────────────
+# 참고: copy_until()   → 동일 DB 내 복사 (분기 이외 용도)
+#       copy_across_db() → 크로스-DB 복사 (branch/manager.py 전용)
+# ──────────────────────────────────────────────
+
+
 class TurnsRepository:
     def __init__(self, session: AsyncSession):
         self._session = session
@@ -112,7 +118,7 @@ class TurnsRepository:
     async def copy_until(
         self, source_session_id: str, target_session_id: str, until_turn_id: int
     ) -> int:
-        """분기용. 부모 → 새 세션으로 turn_id <= until 모두 INSERT."""
+        """동일 DB 내 분기용. 부모 → 새 세션으로 turn_id <= until 모두 INSERT."""
         stmt = (
             select(Turn)
             .where(
@@ -144,6 +150,60 @@ class TurnsRepository:
 
         await self._session.flush()
         return count
+
+    async def copy_across_db(
+        self,
+        target_session: AsyncSession,
+        source_session_id: str,
+        target_session_id: str,
+        until_turn_id: int,
+    ) -> int:
+        """크로스-DB 복사 전용 (branch/manager.py 사용).
+
+        현재 repo가 바인딩된 DB(부모 세션)에서 turn_id <= until_turn_id 범위를
+        읽어, target_session이 가리키는 별개의 DB에 INSERT한다.
+
+        - target_session.commit()은 호출자가 책임진다.
+        - flush만 수행하고 반환.
+
+        Args:
+            target_session: 새 DB에 연결된 AsyncSession (호출자가 관리).
+            source_session_id: 부모 세션 ID (현재 repo가 바인딩된 DB 기준).
+            target_session_id: 새 세션 ID (새 DB에 삽입될 session_id 값).
+            until_turn_id: 복사 상한 (inclusive). 이 turn_id 이하만 복사.
+
+        Returns:
+            int: 복사된 행 수.
+        """
+        stmt = (
+            select(Turn)
+            .where(
+                Turn.session_id == source_session_id,
+                Turn.turn_id <= until_turn_id,
+            )
+            .order_by(Turn.turn_id)
+        )
+        result = await self._session.execute(stmt)
+        rows = result.scalars().all()
+
+        for row in rows:
+            new_turn = Turn(
+                turn_id=row.turn_id,
+                session_id=target_session_id,
+                user_input=row.user_input,
+                assistant_response=row.assistant_response,
+                assistant_response_raw=row.assistant_response_raw,
+                day=row.day,
+                time_of_day=row.time_of_day,
+                active_provider=row.active_provider,
+                created_at=row.created_at,
+                edited_by_user=row.edited_by_user,
+                edited_at=row.edited_at,
+            )
+            target_session.add(new_turn)
+
+        await target_session.flush()
+        return len(rows)
 
     @staticmethod
     def _to_dict(row: Turn) -> dict:

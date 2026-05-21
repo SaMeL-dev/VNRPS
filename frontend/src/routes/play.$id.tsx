@@ -12,6 +12,9 @@
  *   턴 전송: POST /scene/turn (SSE)
  *   재생성: POST /scene/turn/regenerate (SSE)
  *   후보 선택: POST /scene/turn/regenerate/select
+ *   턴 수정: POST /turn/edit
+ *   턴 삭제: POST /turn/delete
+ *   분기: POST /scene/branch (SSE)
  *
  * @tanstack/react-router 파일 기반 라우팅 (UI_SPEC §4.2):
  *   createFileRoute("/play/$id") 사용. Route.useParams()로 파라미터 접근.
@@ -30,6 +33,7 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 export const Route = createFileRoute("/play/$id")({
   component: Play,
 });
+
 import {
   ArrowLeft,
   MoreHorizontal,
@@ -39,6 +43,7 @@ import {
   VolumeX,
   ImageOff,
   Image as ImageIcon,
+  Check,
 } from "lucide-react";
 
 import { useSettings } from "../contexts/SettingsContext";
@@ -51,6 +56,12 @@ import TextStreamer from "../components/TextStreamer";
 import SuggestionsBar from "../components/SuggestionsBar";
 import TurnMenu from "../components/TurnMenu";
 import RegenCompareBar from "../components/RegenCompareBar";
+import {
+  TurnDeleteDialog,
+  BranchDialog,
+  BranchFailedDialog,
+  SimpleConfirmDialog,
+} from "../components/ConfirmDialog";
 
 import type {
   TurnStartedPayload,
@@ -64,6 +75,10 @@ import type {
   ErrorPayload,
   RegenStartedPayload,
   RegenCompletedPayload,
+  BranchStartedPayload,
+  BranchProgressPayload,
+  BranchCompletedPayload,
+  BranchFailedPayload,
 } from "../hooks/useSceneStream";
 
 // ---- 타입 ----
@@ -84,23 +99,34 @@ interface TurnEntry {
   suggestions: string[];
   isStreaming: boolean;
   audioDuration?: number;
-  // 현재 텍스트 타입 (스트리밍 도중 분류용)
+  /** 현재 텍스트 타입 (스트리밍 도중 분류용) */
   currentChunkType?: ChunkType;
 }
 
-// ---- 유틸: ChunkType 추론 ----
+// 삭제 다이얼로그 상태
+interface DeleteDialogState {
+  open: boolean;
+  turnId: number;
+  isFirstTurn: boolean;
+}
 
-function inferChunkType(text: string): ChunkType {
-  const trimmed = text.trimStart();
-  // asterisk로 감싸진 패턴 → narration
-  if (trimmed.startsWith("*") || trimmed.startsWith("（") || trimmed.startsWith("（")) {
-    return "narration";
-  }
-  // 큰따옴표로 시작 → character
-  if (trimmed.startsWith('"') || trimmed.startsWith('"') || trimmed.startsWith("「")) {
-    return "character";
-  }
-  return "narration";
+// 분기 다이얼로그 상태
+interface BranchDialogState {
+  open: boolean;
+  fromTurnId: number;
+}
+
+// branch_failed 다이얼로그 상태
+interface BranchFailedDialogState {
+  open: boolean;
+  errorMessage: string;
+  rolledBack: boolean;
+}
+
+// fatal error 다이얼로그 상태
+interface FatalErrorDialogState {
+  open: boolean;
+  message: string;
 }
 
 // ---- 씬 상태 응답 타입 (API_SPEC §5.2) ----
@@ -141,13 +167,26 @@ interface SceneStateResponse {
   };
 }
 
+// ---- 유틸: ChunkType 추론 ----
+
+function inferChunkType(text: string): ChunkType {
+  const trimmed = text.trimStart();
+  if (trimmed.startsWith("*") || trimmed.startsWith("（") || trimmed.startsWith("(")) {
+    return "narration";
+  }
+  if (trimmed.startsWith('"') || trimmed.startsWith("“") || trimmed.startsWith("「")) {
+    return "character";
+  }
+  return "narration";
+}
+
 // ---- 메인 컴포넌트 ----
 
 export default function Play() {
   // 파일 기반 라우팅: Route.useParams()로 타입 안전하게 파라미터 접근 (UI_SPEC §4.2)
   const { id: storyId } = Route.useParams();
   const navigate = useNavigate();
-  const { settings, updateSettings } = useSettings();
+  const { settings, updateSettings, setSession } = useSettings();
 
   // 트랜스크립트
   const [turns, setTurns] = useState<TurnEntry[]>([]);
@@ -164,12 +203,45 @@ export default function Play() {
   // 추천답변
   const [currentSuggestions, setCurrentSuggestions] = useState<string[]>([]);
 
-  // Toast 메시지
+  // Toast 메시지 (진행 중 분기 Toast는 별도 branchToast)
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // 분기 진행 Toast (branch_completed 전까지 지속)
+  const [branchToast, setBranchToast] = useState<string | null>(null);
+
   // 헤더 메뉴 열림 여부
   const [headMenuOpen, setHeadMenuOpen] = useState(false);
+
+  // 인라인 편집 상태
+  const [editingTurnId, setEditingTurnId] = useState<number | null>(null);
+  const [editingText, setEditingText] = useState("");
+
+  // 삭제 다이얼로그 상태
+  const [deleteDialog, setDeleteDialog] = useState<DeleteDialogState>({
+    open: false,
+    turnId: 0,
+    isFirstTurn: false,
+  });
+
+  // 분기 다이얼로그 상태
+  const [branchDialog, setBranchDialog] = useState<BranchDialogState>({
+    open: false,
+    fromTurnId: 0,
+  });
+
+  // branch_failed 다이얼로그 상태
+  const [branchFailedDialog, setBranchFailedDialog] = useState<BranchFailedDialogState>({
+    open: false,
+    errorMessage: "",
+    rolledBack: false,
+  });
+
+  // fatal error 다이얼로그 상태
+  const [fatalErrorDialog, setFatalErrorDialog] = useState<FatalErrorDialogState>({
+    open: false,
+    message: "",
+  });
 
   // 스크롤 앵커
   const endRef = useRef<HTMLDivElement>(null);
@@ -183,6 +255,9 @@ export default function Play() {
 
   // 현재 스트리밍 중인 턴 ID ref (클로저 문제 방지)
   const streamingTurnIdRef = useRef<number | null>(null);
+
+  // 분기 진행 중 새 세션 ID 보관 (branch_completed 전환 시 사용)
+  const pendingBranchSessionIdRef = useRef<string | null>(null);
 
   // ---- Toast 표시 ----
 
@@ -214,6 +289,12 @@ export default function Play() {
   }, []);
 
   const handleTextChunk = useCallback((payload: TextChunkPayload) => {
+    // Regen 스트리밍 청크는 useRegenCandidates로 라우팅
+    if (payload.candidate_id !== null) {
+      regen.appendChunkToActive(payload.text);
+      return;
+    }
+
     const turnId = streamingTurnIdRef.current;
     if (turnId === null) return;
 
@@ -221,7 +302,6 @@ export default function Play() {
       prev.map((t) => {
         if (t.turnId !== turnId) return t;
         const newText = t.text + payload.text;
-        // 첫 chunk에서 타입 추론
         const chunkType =
           t.text === "" ? inferChunkType(payload.text) : t.currentChunkType ?? "character";
         return {
@@ -232,17 +312,16 @@ export default function Play() {
         };
       })
     );
-  }, []);
+  }, [regen]);
 
   const handleAudioFragment = useCallback(
     (payload: AudioFragmentPayload) => {
       const turnId = streamingTurnIdRef.current;
       if (turnId === null) return;
 
-      // RegenCompareBar 활성 중에는 regen context의 candidate_id로 구분
+      // Regen 컨텍스트 오디오는 선택 후 재호출 정책 (UI_SPEC §7.2)
       if (payload.candidate_id !== null) return;
 
-      // chunkType 추론은 현재 스트리밍 턴에서 가져옴
       const currentTurn = turns.find((t) => t.turnId === turnId);
       const chunkType = currentTurn?.currentChunkType ?? "character";
 
@@ -257,37 +336,49 @@ export default function Play() {
     [audioQueue, turns]
   );
 
-  const handleSceneImage = useCallback((payload: SceneImagePayload) => {
-    const turnId = streamingTurnIdRef.current;
-    if (turnId === null) return;
-    if (payload.candidate_id !== null) return;
+  const handleSceneImage = useCallback(
+    (payload: SceneImagePayload) => {
+      // image_enabled=false 면 이미지 처리 skip (S-08)
+      if (!settings.imageEnabled) return;
 
-    // base64 이미지를 Blob URL로 변환
-    const byteChars = atob(payload.image_b64);
-    const byteArr = new Uint8Array(byteChars.length);
-    for (let i = 0; i < byteChars.length; i++) {
-      byteArr[i] = byteChars.charCodeAt(i);
-    }
-    const blob = new Blob([byteArr], { type: "image/png" });
-    const url = URL.createObjectURL(blob);
+      // Regen 후보 이미지는 useRegenCandidates로 라우팅
+      if (payload.candidate_id !== null) {
+        const byteCharsR = atob(payload.image_b64);
+        const byteArrR = new Uint8Array(byteCharsR.length);
+        for (let i = 0; i < byteCharsR.length; i++) byteArrR[i] = byteCharsR.charCodeAt(i);
+        const blobR = new Blob([byteArrR], { type: "image/png" });
+        regen.addImageToActive({ url: URL.createObjectURL(blobR), placeholderIndex: payload.placeholder_index });
+        return;
+      }
 
-    setTurns((prev) =>
-      prev.map((t) => {
-        if (t.turnId !== turnId) return t;
-        return {
-          ...t,
-          images: [
-            ...t.images,
-            {
-              url,
-              placeholderIndex: payload.placeholder_index,
-              arrivedAfterComplete: payload.arrived_after_turn_complete,
-            },
-          ],
-        };
-      })
-    );
-  }, []);
+      const turnId = streamingTurnIdRef.current;
+      if (turnId === null) return;
+
+      const byteChars = atob(payload.image_b64);
+      const byteArr = new Uint8Array(byteChars.length);
+      for (let i = 0; i < byteChars.length; i++) byteArr[i] = byteChars.charCodeAt(i);
+      const blob = new Blob([byteArr], { type: "image/png" });
+      const url = URL.createObjectURL(blob);
+
+      setTurns((prev) =>
+        prev.map((t) => {
+          if (t.turnId !== turnId) return t;
+          return {
+            ...t,
+            images: [
+              ...t.images,
+              {
+                url,
+                placeholderIndex: payload.placeholder_index,
+                arrivedAfterComplete: payload.arrived_after_turn_complete,
+              },
+            ],
+          };
+        })
+      );
+    },
+    [settings.imageEnabled, regen]
+  );
 
   const handleRefusalDetected = useCallback(
     (payload: RefusalDetectedPayload) => {
@@ -300,19 +391,26 @@ export default function Play() {
     [showToast]
   );
 
-  const handleSuggestions = useCallback((payload: SuggestionsPayload) => {
-    if (payload.candidate_id !== null) return;
-    setCurrentSuggestions(payload.items);
+  const handleSuggestions = useCallback(
+    (payload: SuggestionsPayload) => {
+      // Regen 후보 suggestions는 useRegenCandidates로 라우팅
+      if (payload.candidate_id !== null) {
+        regen.setSuggestionsForActive([...payload.items]);
+        return;
+      }
 
-    // 현재 턴에도 저장
-    const turnId = streamingTurnIdRef.current;
-    if (turnId === null) return;
-    setTurns((prev) =>
-      prev.map((t) =>
-        t.turnId === turnId ? { ...t, suggestions: [...payload.items] } : t
-      )
-    );
-  }, []);
+      setCurrentSuggestions(payload.items);
+
+      const turnId = streamingTurnIdRef.current;
+      if (turnId === null) return;
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.turnId === turnId ? { ...t, suggestions: [...payload.items] } : t
+        )
+      );
+    },
+    [regen]
+  );
 
   const handleTurnComplete = useCallback(
     (_payload: TurnCompletePayload) => {
@@ -324,10 +422,8 @@ export default function Play() {
       );
       streamingTurnIdRef.current = null;
 
-      // 세션 턴 카운트 갱신
       setSessionMeta((prev) => ({ ...prev, turnCount: prev.turnCount + 1 }));
 
-      // 스크롤
       setTimeout(() => {
         endRef.current?.scrollIntoView({ behavior: "smooth" });
       }, 100);
@@ -351,16 +447,21 @@ export default function Play() {
 
   const handleError = useCallback(
     (payload: ErrorPayload) => {
-      showToast(`오류: ${payload.message}`, 5000);
       if (payload.fatal) {
         setIsInputDisabled(false);
         streamingTurnIdRef.current = null;
+        // fatal error → ConfirmDialog (UI_SPEC §7.4)
+        setFatalErrorDialog({ open: true, message: payload.message });
+      } else {
+        // fatal: false → Toast 경고 + 폴백 진행
+        showToast(`오류: ${payload.message}`, 5000);
       }
     },
     [showToast]
   );
 
   // Regen SSE 핸들러
+
   const handleRegenStarted = useCallback(
     (payload: RegenStartedPayload) => {
       regen.startRegen(payload.candidate_id);
@@ -377,7 +478,65 @@ export default function Play() {
     [regen]
   );
 
-  // SSE 훅
+  // Branch SSE 핸들러
+
+  const handleBranchStarted = useCallback((payload: BranchStartedPayload) => {
+    pendingBranchSessionIdRef.current = payload.new_session_id;
+    setBranchToast("새 에피소드 생성 중…");
+    setIsInputDisabled(true);
+  }, []);
+
+  const handleBranchProgress = useCallback((payload: BranchProgressPayload) => {
+    const stageLabel: Record<string, string> = {
+      copy_db: "SQLite 복사 중",
+      copy_chroma_db: "벡터 DB 복사 중",
+      copy_scene_cache: "이미지 복사 중",
+      register_session: "세션 등록 중",
+    };
+    const label = stageLabel[payload.stage] ?? payload.stage;
+    const pct = Math.round(payload.progress * 100);
+    setBranchToast(`${label}… (${pct}%)`);
+  }, []);
+
+  const handleBranchCompleted = useCallback(
+    (payload: BranchCompletedPayload) => {
+      setBranchToast(null);
+      setIsInputDisabled(false);
+      pendingBranchSessionIdRef.current = null;
+
+      // 새 세션으로 자동 전환 (UI_SPEC §6.7 §7.3)
+      setSession(storyId, payload.new_session_id);
+      showToast(`새 에피소드 "${payload.session_meta.title}"로 이동합니다.`, 3000);
+
+      // play 화면 재진입: 같은 경로에서 storyId 유지 + 새 세션 ID로 전환
+      // sessionId는 SettingsContext에서 이미 갱신됨 → 다음 GET /scene/state에서 반영
+      setTimeout(() => {
+        // 트랜스크립트 초기화 후 재로드
+        setTurns([]);
+        setCurrentSuggestions([]);
+        regen.clearCandidates();
+        void navigate({ to: `/play/${storyId}` });
+      }, 1500);
+    },
+    [storyId, setSession, showToast, navigate, regen]
+  );
+
+  const handleBranchFailed = useCallback(
+    (payload: BranchFailedPayload) => {
+      setBranchToast(null);
+      setIsInputDisabled(false);
+      pendingBranchSessionIdRef.current = null;
+      // branch_failed → ConfirmDialog (S-13, UI_SPEC §7.4)
+      setBranchFailedDialog({
+        open: true,
+        errorMessage: payload.message,
+        rolledBack: payload.rolled_back,
+      });
+    },
+    []
+  );
+
+  // SSE 훅 (branch 핸들러 실구현)
   const { startStream } = useSceneStream({
     onTurnStarted: handleTurnStarted,
     onTextChunk: handleTextChunk,
@@ -390,17 +549,15 @@ export default function Play() {
     onError: handleError,
     onRegenStarted: handleRegenStarted,
     onRegenCompleted: handleRegenCompleted,
-    // Branch 이벤트는 9~11단계 구현 예정 (placeholder)
-    onBranchStarted: (p) => console.debug("[branch_started]", p),
-    onBranchProgress: (p) => console.debug("[branch_progress]", p),
-    onBranchCompleted: (p) => console.debug("[branch_completed]", p),
-    onBranchFailed: (p) => console.debug("[branch_failed]", p),
-    // memory_updated, token_usage는 9~11단계
+    onBranchStarted: handleBranchStarted,
+    onBranchProgress: handleBranchProgress,
+    onBranchCompleted: handleBranchCompleted,
+    onBranchFailed: handleBranchFailed,
     onMemoryUpdated: (p) => console.debug("[memory_updated]", p),
     onTokenUsage: (p) => console.debug("[token_usage]", p),
   });
 
-  // ---- 진입 시 GET /scene/state ----
+  // ---- 진입 시 GET /scene/state (S-09 regen_state 복원 포함) ----
 
   useEffect(() => {
     void (async () => {
@@ -417,21 +574,18 @@ export default function Play() {
 
         const data: SceneStateResponse = await res.json();
 
-        // 설정 동기화
         updateSettings({
           voiceMode: data.voice_mode,
           imageEnabled: data.image_enabled,
           activeProvider: data.active_provider,
         });
 
-        // 세션 메타
         setSessionMeta({
           title: data.session_meta.title,
           turnCount: data.session_meta.turn_count,
           timeOfDay: data.time_of_day,
         });
 
-        // 마지막 턴 복원 (씬 상태에서)
         if (data.last_text) {
           const chunkType = inferChunkType(data.last_text);
           setTurns([
@@ -448,18 +602,15 @@ export default function Play() {
           ]);
         }
 
-        // Regen 후보 복원
+        // Regen 후보 복원 (S-09)
         if (data.regen_state.has_candidates && data.regen_state.candidates.length > 0) {
           const candidates = data.regen_state.candidates.map((c) => ({
             candidateId: c.candidate_id,
             text: c.text,
-            images: c.image_url
-              ? [{ url: c.image_url, placeholderIndex: 0 }]
-              : [],
+            images: c.image_url ? [{ url: c.image_url, placeholderIndex: 0 }] : [],
             suggestions: c.suggestions,
             createdAt: c.created_at,
           }));
-
           const selectedIndex = data.regen_state.selected_candidate_id ?? 0;
           regen.restoreFromState(candidates, selectedIndex);
         }
@@ -467,9 +618,31 @@ export default function Play() {
         console.warn("[Play] /scene/state 실패:", err);
       }
     })();
-    // 진입 1회만 실행
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storyId]);
+
+  // ---- Regen 후보 선택 (sendTurn이 참조하므로 먼저 정의) ----
+
+  const selectRegenCandidate = useCallback(
+    async (turnId: number, candidateId: number) => {
+      try {
+        await fetch("/scene/turn/regenerate/select", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-User-Id": settings.userId,
+            "X-Session-Id": settings.sessionId,
+            "X-Story-Id": storyId,
+          },
+          body: JSON.stringify({ turn_id: turnId, candidate_id: candidateId }),
+        });
+        regen.clearCandidates();
+      } catch (err) {
+        console.warn("[Play] regenerate/select 실패:", err);
+      }
+    },
+    [settings, storyId, regen]
+  );
 
   // ---- 턴 전송 ----
 
@@ -477,13 +650,15 @@ export default function Play() {
     (text: string) => {
       if (!text.trim() || isInputDisabled) return;
 
-      // Regen 후보가 있으면 자동 선택 처리 (UI_SPEC §6.8 휘발성 정책)
+      // Regen 후보가 있으면 활성 후보 자동 선택 (UI_SPEC §6.8 휘발성 정책)
       if (regen.regenState.candidates.length > 0 && regen.activeCandidate) {
-        void selectRegenCandidate(regen.activeCandidate.candidateId);
+        const lastLlmTurn = [...turns].reverse().find((t) => t.role !== "user");
+        if (lastLlmTurn) {
+          void selectRegenCandidate(lastLlmTurn.turnId, regen.activeCandidate.candidateId);
+        }
       }
 
-      // 사용자 입력 턴 추가
-      const userTurnId = Date.now(); // 임시 ID (backend 할당 전)
+      const userTurnId = Date.now();
       setTurns((prev) => [
         ...prev,
         {
@@ -498,7 +673,6 @@ export default function Play() {
       setInputText("");
       setCurrentSuggestions([]);
 
-      // textarea 높이 리셋
       if (textareaRef.current) {
         textareaRef.current.style.height = "auto";
       }
@@ -521,30 +695,7 @@ export default function Play() {
         }
       );
     },
-    [isInputDisabled, regen, settings, storyId, startStream]
-  );
-
-  // ---- Regen 후보 선택 ----
-
-  const selectRegenCandidate = useCallback(
-    async (candidateId: number) => {
-      try {
-        await fetch("/scene/turn/regenerate/select", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-User-Id": settings.userId,
-            "X-Session-Id": settings.sessionId,
-            "X-Story-Id": storyId,
-          },
-          body: JSON.stringify({ candidate_id: candidateId }),
-        });
-        regen.clearCandidates();
-      } catch (err) {
-        console.warn("[Play] regenerate/select 실패:", err);
-      }
-    },
-    [settings, storyId, regen]
+    [isInputDisabled, regen, settings, storyId, startStream, selectRegenCandidate, turns]
   );
 
   // ---- Regenerate 시작 ----
@@ -561,11 +712,146 @@ export default function Play() {
     );
   }, [settings, storyId, startStream]);
 
+  // ---- 턴 인라인 편집 ----
+
+  const startEdit = useCallback((turn: TurnEntry) => {
+    setEditingTurnId(turn.turnId);
+    setEditingText(turn.text);
+  }, []);
+
+  const cancelEdit = useCallback(() => {
+    setEditingTurnId(null);
+    setEditingText("");
+  }, []);
+
+  const submitEdit = useCallback(
+    async (turnId: number) => {
+      const turn = turns.find((t) => t.turnId === turnId);
+      if (!turn) return;
+
+      // 수정할 필드: user 턴 → user_input, LLM 턴 → assistant_response
+      const patch =
+        turn.role === "user"
+          ? { user_input: editingText }
+          : { assistant_response: editingText };
+
+      try {
+        const res = await fetch("/turn/edit", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-User-Id": settings.userId,
+            "X-Session-Id": settings.sessionId,
+            "X-Story-Id": storyId,
+          },
+          body: JSON.stringify({ turn_id: turnId, patch }),
+        });
+
+        if (res.ok) {
+          // 로컬 상태 즉시 반영
+          setTurns((prev) =>
+            prev.map((t) => (t.turnId === turnId ? { ...t, text: editingText } : t))
+          );
+          showToast("수정됐습니다.");
+          // 후속 턴 유지 안내 (UI_SPEC §6.7 "분기" 유도)
+          showToast("후속 턴까지 바꾸려면 분기 기능을 사용하세요.", 4000);
+        } else {
+          const errData = await res.json().catch(() => ({ detail: res.statusText }));
+          showToast(`수정 실패: ${String(errData?.detail ?? res.statusText)}`, 5000);
+        }
+      } catch (err) {
+        console.warn("[Play] turn/edit 실패:", err);
+        showToast("수정 요청 실패. 다시 시도해주세요.", 4000);
+      } finally {
+        cancelEdit();
+      }
+    },
+    [turns, editingText, settings, storyId, showToast, cancelEdit]
+  );
+
+  // ---- 턴 삭제 ----
+
+  const openDeleteDialog = useCallback(
+    (turnId: number) => {
+      const minTurnId = Math.min(...turns.map((t) => t.turnId));
+      setDeleteDialog({
+        open: true,
+        turnId,
+        isFirstTurn: turnId === minTurnId,
+      });
+    },
+    [turns]
+  );
+
+  const handleDeleteConfirm = useCallback(
+    async (mode: "single" | "cascade") => {
+      const { turnId } = deleteDialog;
+      setDeleteDialog((prev) => ({ ...prev, open: false }));
+
+      try {
+        const res = await fetch("/turn/delete", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-User-Id": settings.userId,
+            "X-Session-Id": settings.sessionId,
+            "X-Story-Id": storyId,
+          },
+          body: JSON.stringify({ turn_id: turnId, mode }),
+        });
+
+        if (res.ok) {
+          if (mode === "single") {
+            setTurns((prev) => prev.filter((t) => t.turnId !== turnId));
+          } else {
+            // cascade: 해당 턴부터 끝까지 제거
+            setTurns((prev) => prev.filter((t) => t.turnId < turnId));
+          }
+          setSessionMeta((prev) => ({ ...prev, turnCount: Math.max(0, prev.turnCount - 1) }));
+          showToast("삭제됐습니다.");
+          regen.clearCandidates();
+        } else {
+          const errData = await res.json().catch(() => ({ detail: res.statusText }));
+          showToast(`삭제 실패: ${String(errData?.detail ?? res.statusText)}`, 5000);
+        }
+      } catch (err) {
+        console.warn("[Play] turn/delete 실패:", err);
+        showToast("삭제 요청 실패. 다시 시도해주세요.", 4000);
+      }
+    },
+    [deleteDialog, settings, storyId, showToast, regen]
+  );
+
+  // ---- 분기 ----
+
+  const openBranchDialog = useCallback((turnId: number) => {
+    setBranchDialog({ open: true, fromTurnId: turnId });
+  }, []);
+
+  const handleBranchConfirm = useCallback(
+    (newSessionTitle: string) => {
+      setBranchDialog((prev) => ({ ...prev, open: false }));
+
+      startStream(
+        "/scene/branch",
+        {
+          from_turn_id: branchDialog.fromTurnId,
+          ...(newSessionTitle ? { new_session_title: newSessionTitle } : {}),
+        },
+        {
+          "X-User-Id": settings.userId,
+          "X-Session-Id": settings.sessionId,
+          "X-Story-Id": storyId,
+        }
+      );
+    },
+    [branchDialog.fromTurnId, settings, storyId, startStream]
+  );
+
   // ---- textarea auto-grow ----
 
   const handleTextareaChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     setInputText(e.target.value);
-    // auto-grow
     const el = e.target;
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
@@ -610,7 +896,6 @@ export default function Play() {
           className="frost-card flex items-center justify-between p-3 pl-5 max-w-4xl mx-auto"
           style={{ borderRadius: 22 }}
         >
-          {/* 좌측: 뒤로 가기 + 스토리 정보 */}
           <div className="flex items-center gap-3">
             <button
               onClick={() => void navigate({ to: "/" })}
@@ -621,7 +906,6 @@ export default function Play() {
               <ArrowLeft className="h-5 w-5 text-[#3e3e3e]" />
             </button>
 
-            {/* 스토리 정보 */}
             <div>
               <p className="text-[13px] font-medium leading-tight text-[#000000]">
                 {sessionMeta.title}
@@ -633,7 +917,6 @@ export default function Play() {
             </div>
           </div>
 
-          {/* 우측: 액션 칩들 */}
           <div className="flex items-center gap-2">
             {/* TTS 토글 */}
             <button
@@ -707,7 +990,7 @@ export default function Play() {
                                  transition-colors text-[#3e3e3e]"
                       onClick={() => {
                         setHeadMenuOpen(false);
-                        showToast(`${label} — 9~11단계 구현 예정`);
+                        showToast(`${label} — 추후 구현 예정`);
                       }}
                     >
                       {label}
@@ -724,34 +1007,47 @@ export default function Play() {
       <div className="relative flex-1 px-6 py-10 mx-auto max-w-3xl space-y-6">
         {turns.map((turn, idx) => {
           const isLastLlm = turn.turnId === lastLlmTurnId && turn.role !== "user";
+          const isLastTurn = idx === turns.length - 1;
+          const isEditing = editingTurnId === turn.turnId;
 
           return (
             <div key={`${turn.turnId}-${idx}`} className="group relative">
-              {/* TurnMenu (hover 시 노출) */}
-              <div className="absolute right-0 top-0 z-10">
-                <TurnMenu
-                  turnId={turn.turnId}
-                  role={turn.role}
-                  isLastLlmTurn={isLastLlm}
-                  onRegenerate={isLastLlm ? startRegen : undefined}
-                  onEdit={() => showToast("수정 기능은 9단계 구현 예정")}
-                  onDelete={() => showToast("삭제 기능은 9단계 구현 예정")}
-                  onBranch={() => showToast("분기 기능은 9단계 구현 예정")}
-                />
-              </div>
+              {/* TurnMenu (hover 시 노출) — 편집 중이 아닐 때만 표시 */}
+              {!isEditing && (
+                <div className="absolute right-0 top-0 z-10">
+                  <TurnMenu
+                    turnId={turn.turnId}
+                    role={turn.role}
+                    isLastLlmTurn={isLastLlm}
+                    isLastTurn={isLastTurn}
+                    onRegenerate={isLastLlm ? startRegen : undefined}
+                    onEdit={() => startEdit(turn)}
+                    onDelete={() => openDeleteDialog(turn.turnId)}
+                    onBranch={() => openBranchDialog(turn.turnId)}
+                  />
+                </div>
+              )}
 
-              {/* RegenCompareBar — 마지막 LLM 턴에 후보가 있으면 교체 표시 */}
-              {isLastLlm && regen.regenState.candidates.length > 0 ? (
+              {/* 인라인 편집 모드 */}
+              {isEditing ? (
+                <InlineEditBlock
+                  turn={turn}
+                  value={editingText}
+                  onChange={setEditingText}
+                  onSave={() => void submitEdit(turn.turnId)}
+                  onCancel={cancelEdit}
+                />
+              ) : isLastLlm && regen.regenState.candidates.length > 0 ? (
+                /* RegenCompareBar — 마지막 LLM 턴에 후보 있으면 교체 표시 */
                 <RegenCompareBar
                   candidates={regen.regenState.candidates}
                   activeIndex={regen.regenState.activeIndex}
                   isGenerating={regen.regenState.isGenerating}
                   onChangeIndex={regen.setActiveIndex}
-                  onSelect={(candidateId) => void selectRegenCandidate(candidateId)}
+                  onSelect={(candidateId) => void selectRegenCandidate(turn.turnId, candidateId)}
                   onClose={() => {
-                    // 첫 후보 강제 선택 처리
-                    const first = regen.regenState.candidates[0];
-                    if (first) void selectRegenCandidate(first.candidateId);
+                    const active = regen.activeCandidate;
+                    if (active) void selectRegenCandidate(turn.turnId, active.candidateId);
                     else regen.clearCandidates();
                   }}
                 />
@@ -768,7 +1064,6 @@ export default function Play() {
           );
         })}
 
-        {/* 스크롤 앵커 */}
         <div ref={endRef} />
       </div>
 
@@ -781,7 +1076,6 @@ export default function Play() {
         }}
       >
         <div className="mx-auto max-w-3xl">
-          {/* 추천답변 바 */}
           <SuggestionsBar
             suggestions={currentSuggestions}
             autoSend={settings.suggestions.clickAutoSend}
@@ -789,7 +1083,6 @@ export default function Play() {
             onSelect={handleSuggestionSelect}
           />
 
-          {/* 입력창 */}
           <div
             className="bubble-card flex items-end gap-2 p-2 pl-5"
             style={{ borderRadius: 22 }}
@@ -807,7 +1100,6 @@ export default function Play() {
               style={{ fontFamily: "var(--font-sans)" }}
             />
 
-            {/* 다시 생성 버튼 */}
             <button
               onClick={startRegen}
               disabled={isInputDisabled || lastLlmTurnId === null}
@@ -819,7 +1111,6 @@ export default function Play() {
               <RefreshCw className="h-4 w-4 text-[#3e3e3e]" />
             </button>
 
-            {/* 보내기 버튼 */}
             <button
               onClick={() => sendTurn(inputText)}
               disabled={isInputDisabled || !inputText.trim()}
@@ -835,14 +1126,13 @@ export default function Play() {
             </button>
           </div>
 
-          {/* 캡션 */}
           <p className="text-center text-[11px] text-[#636363] mt-3">
             AI가 상황과 대사를 이어 씁니다 · Shift+Enter 줄바꿈
           </p>
         </div>
       </div>
 
-      {/* ===== Toast ===== */}
+      {/* ===== Toast (일반) ===== */}
       {toast && (
         <div
           className="fixed bottom-28 left-1/2 -translate-x-1/2 z-50
@@ -852,6 +1142,127 @@ export default function Play() {
           {toast}
         </div>
       )}
+
+      {/* ===== Branch 진행 Toast (지속형) ===== */}
+      {branchToast && (
+        <div
+          className="fixed bottom-40 left-1/2 -translate-x-1/2 z-50
+                     frost-card px-5 py-3 rounded-[22px] text-[13px] text-[#3e3e3e]
+                     shadow-md flex items-center gap-2"
+        >
+          <span className="inline-block h-3 w-3 rounded-full border-2 border-[#007aff]
+                           border-t-transparent animate-spin" />
+          {branchToast}
+        </div>
+      )}
+
+      {/* ===== 다이얼로그들 ===== */}
+
+      {/* 턴 삭제 다이얼로그 */}
+      <TurnDeleteDialog
+        open={deleteDialog.open}
+        onClose={() => setDeleteDialog((prev) => ({ ...prev, open: false }))}
+        turnId={deleteDialog.turnId}
+        isFirstTurn={deleteDialog.isFirstTurn}
+        onConfirm={(mode) => void handleDeleteConfirm(mode)}
+      />
+
+      {/* 분기 다이얼로그 */}
+      <BranchDialog
+        open={branchDialog.open}
+        onClose={() => setBranchDialog((prev) => ({ ...prev, open: false }))}
+        fromTurnId={branchDialog.fromTurnId}
+        onConfirm={handleBranchConfirm}
+      />
+
+      {/* branch_failed 다이얼로그 */}
+      <BranchFailedDialog
+        open={branchFailedDialog.open}
+        onClose={() => setBranchFailedDialog((prev) => ({ ...prev, open: false }))}
+        errorMessage={branchFailedDialog.errorMessage}
+        rolledBack={branchFailedDialog.rolledBack}
+      />
+
+      {/* fatal error 다이얼로그 */}
+      <SimpleConfirmDialog
+        open={fatalErrorDialog.open}
+        onClose={() => setFatalErrorDialog((prev) => ({ ...prev, open: false }))}
+        title="심각한 오류가 발생했습니다"
+        description={fatalErrorDialog.message}
+        confirmLabel="닫기"
+        onConfirm={() => setFatalErrorDialog((prev) => ({ ...prev, open: false }))}
+      />
+    </div>
+  );
+}
+
+// ---- 인라인 편집 블록 ----
+
+interface InlineEditBlockProps {
+  turn: TurnEntry;
+  value: string;
+  onChange: (v: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+}
+
+function InlineEditBlock({ turn, value, onChange, onSave, onCancel }: InlineEditBlockProps) {
+  const label = turn.role === "user" ? "사용자 입력 수정" : "응답 수정";
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    textareaRef.current?.focus();
+    // 커서를 끝으로 이동
+    const el = textareaRef.current;
+    if (el) {
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+    }
+  }, []);
+
+  return (
+    <div className="frost-card rounded-[22px] p-4 space-y-3">
+      <p className="text-[12px] text-[#636363] font-medium">{label}</p>
+      <textarea
+        ref={textareaRef}
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value);
+          e.target.style.height = "auto";
+          e.target.style.height = `${e.target.scrollHeight}px`;
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onCancel();
+          // Ctrl+Enter 저장
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            onSave();
+          }
+        }}
+        rows={3}
+        className="w-full resize-none rounded-[14px] border border-black/10 bg-white/80
+                   px-4 py-3 text-[15px] leading-relaxed outline-none
+                   focus:border-[#007aff] transition-colors"
+        style={{ fontFamily: "var(--font-sans)" }}
+      />
+      <div className="flex justify-end gap-2">
+        <button
+          onClick={onCancel}
+          className="px-4 py-2 rounded-full text-[13px] font-medium text-[#636363]
+                     hover:bg-black/5 transition-colors border border-black/10"
+        >
+          취소
+        </button>
+        <button
+          onClick={onSave}
+          className="pill-primary flex items-center gap-1.5"
+        >
+          <Check className="h-3.5 w-3.5" />
+          저장
+        </button>
+      </div>
+      <p className="text-[11px] text-[#636363]">Ctrl+Enter 저장 · ESC 취소</p>
     </div>
   );
 }
@@ -883,7 +1294,6 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
   if (turn.role === "narration") {
     return (
       <div className="space-y-3">
-        {/* 이미지 */}
         {turn.images.length > 0 && (
           <SceneRenderer
             images={turn.images.map((img) => ({
@@ -893,7 +1303,6 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
             }))}
           />
         )}
-        {/* 나레이션 텍스트 */}
         <p className="text-[15px] leading-[1.8] text-[#3e3e3e] italic px-2">
           <TextStreamer
             text={turn.text}
@@ -909,7 +1318,6 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
   // character block
   return (
     <div className="flex gap-3 items-start">
-      {/* 아바타 */}
       <div
         className="h-10 w-10 rounded-full bg-[#000000] text-white grid place-items-center
                    shrink-0 text-sm"
@@ -918,9 +1326,7 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
         L
       </div>
 
-      {/* 카드 */}
       <div className="frost-card max-w-[82%] px-5 py-4" style={{ borderRadius: 22 }}>
-        {/* 이름 행 */}
         <div className="flex items-center justify-between gap-3 mb-1.5">
           <span className="font-medium text-sm text-[#000000]">라나</span>
           <button
@@ -934,7 +1340,6 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
           </button>
         </div>
 
-        {/* 대사 */}
         <p className="text-[15px] leading-relaxed text-[#000000]">
           <TextStreamer
             text={turn.text}
@@ -944,7 +1349,6 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
           />
         </p>
 
-        {/* 파형 (재생 중) */}
         {audioPlaying && <WaveformBars />}
       </div>
     </div>
@@ -966,3 +1370,4 @@ function WaveformBars() {
     </div>
   );
 }
+
