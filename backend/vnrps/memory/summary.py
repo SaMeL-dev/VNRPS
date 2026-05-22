@@ -78,6 +78,50 @@ class SummaryService:
             result = resp.json()
             return json.loads(result["message"]["content"])
 
+    async def summarize_daily(self, input_text: str, day: int) -> dict[str, Any]:
+        """일일 종합 요약 — long_term 직행 INSERT용 (v0.2.10 trigger 2).
+
+        memory_manager가 사전 조립한 input_text를 받아 Gemma 4 E4B에 단발 호출.
+        입력은 [미요약 턴 원문] + [해당 일자 turn_window 슬롯들] 두 섹션 합산본.
+        short_term 경유 X. ARCHITECTURE §3.4.1 / CLAUDE.md §11.3.1.
+
+        Args:
+            input_text: memory_manager가 조립한 입력 텍스트.
+            day: 종료되는 날짜 (Day N).
+
+        Returns:
+            {
+                "title": str,           # "Day N. 종합 요약" 고정 형식 권장
+                "summary": str,         # 일일 종합 본문
+                "characters": list[str],# 등장 인물 목록
+            }
+        """
+        system = (
+            f"Day {day}의 종합 결과를 객관적 관찰자 시점에서 요약.\n"
+            "전체 흐름 + 핵심 사건 + 등장인물 변화 중심.\n"
+            "페르소나 미적용. 6하원칙 기반.\n"
+            f'출력은 JSON: {{"title": "Day {day}. 종합 요약", '
+            '"summary": "...", "characters": [...]}'
+        )
+
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.post(
+                f"{self._host}/api/chat",
+                json={
+                    "model": self._model,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": input_text},
+                    ],
+                    "format": "json",
+                    "stream": False,
+                    "think": False,
+                },
+            )
+            resp.raise_for_status()
+            result = resp.json()
+            return json.loads(result["message"]["content"])
+
     async def health_check(self) -> dict:
         """GET /api/tags + gemma4:e4b 모델 존재 확인."""
         try:

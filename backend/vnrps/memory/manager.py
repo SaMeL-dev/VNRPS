@@ -1,26 +1,43 @@
 """MemoryManager — 4계층 메모리 조립 + 갱신 오케스트레이터.
 
-ARCHITECTURE §3.4, §4.7, §4.14 / API_SPEC §5.3~5.7, §5.15, §5.16, §7.6
+ARCHITECTURE §3.4, §3.4.1 (Gemma 트리거 2종 v0.2.10), §4.7, §4.14
+API_SPEC §5.3~5.7, §5.15, §5.16, §6.3.7 (memory_updated SSE), §7.6
 
 4계층 책임 (절대 통합 금지, Forbidden 3):
   - Working Context  : turns 테이블 슬라이스 뷰만 사용, 별도 영속 X
-  - Short-term Memory: 씬 종료 메타 태그 트리거 시 요약 삽입 (4~6 슬롯)
-  - Long-term Memory : Short-term 슬롯 임계 초과 → 가장 오래된 항목 승격 + ChromaDB
+  - Short-term Memory: 5턴 임계 도달 시 turn_window 슬롯 삽입 (slot_type="turn_window")
+  - Long-term Memory : [TIME_ADVANCE: day] 시 daily_summary 직행 INSERT + turn_window 임계 승격
   - Relations / Goals: 매 턴 항상 주입
+
+Gemma 4 호출 트리거 (v0.2.10):
+  1. turn_window — 직전 turn_window 슬롯 이후 5턴 누적
+  2. daily_summary — LLM이 [TIME_ADVANCE: day] 출력
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from vnrps.memory.embedding import EmbeddingService
 from vnrps.memory.summary import SummaryService
 from vnrps.schemas.memory import MemoryResummaryStatus
 from vnrps.schemas.settings import MemoryConfig
+from vnrps.schemas.sse import MemoryUpdatedPayload
+
+if TYPE_CHECKING:
+    from vnrps.sse.emitter import SSEEmitter
 
 logger = logging.getLogger(__name__)
+
+# v0.2.10 slot_type enum (summary JSON 내 키)
+SLOT_TYPE_TURN_WINDOW = "turn_window"
+SLOT_TYPE_DAILY_SUMMARY = "daily_summary"
+
+# 5턴 임계 (ARCHITECTURE §3.4.1 트리거 1)
+TURN_WINDOW_SIZE = 5
 
 
 class MemoryManager:
@@ -174,66 +191,99 @@ class MemoryManager:
         }
 
     # ────────────────────────────────────────────────────────────────
-    # public: 씬 종료 트리거 (scene-end 메타 태그 감지 시 Orchestrator 호출)
+    # public: 매 턴 INSERT 직후 호출 진입점 (Gemma 트리거 2종 평가, v0.2.10)
+    # ARCHITECTURE §3.4.1 / API_SPEC §6.3.7
     # ────────────────────────────────────────────────────────────────
+
+    async def on_turn_complete(
+        self,
+        session_id: str,
+        turn_id: int,
+        day: int,
+        time_advance: Optional[Literal["morning", "afternoon", "evening", "night", "day"]],
+        emitter: Optional["SSEEmitter"] = None,
+    ) -> dict[str, bool]:
+        """매 턴 INSERT 직후 호출. 두 트리거 평가 + 비동기 요약.
+
+        ARCHITECTURE §3.4.1 (v0.2.10):
+          - 트리거 1 (turn_window): 직전 turn_window 슬롯 이후 5턴 누적 시 → short_term INSERT
+          - 트리거 2 (daily_summary): time_advance="day" 시 → long_term 직행 INSERT
+
+        동시 발생 시 트리거 1 먼저 → 트리거 2가 방금 생성된 turn_window 포함.
+
+        Args:
+            session_id: 현재 세션 ID
+            turn_id: 방금 INSERT된 턴 ID
+            day: 현재 일자 (Day N)
+            time_advance: [TIME_ADVANCE: ...] 메타 태그 값 ("day" 시 트리거 2 발동)
+            emitter: SSEEmitter (memory_updated SSE 송출용, None이면 SSE 미발화)
+
+        Returns:
+            {"turn_window_created": bool, "daily_summary_created": bool}
+            - 호출자(orchestrator)가 후속 처리(auto_revert 등)에서 활용
+        """
+        result = {"turn_window_created": False, "daily_summary_created": False}
+
+        if self._memory_repo is None:
+            logger.warning("on_turn_complete: memory_repo 미주입 — 건너뜀")
+            return result
+
+        # ── 트리거 1 평가: turn_window (5턴 임계) ──
+        try:
+            last_window = await self._memory_repo.get_latest_short_term_window(session_id)
+            last_window_end = -1
+            if last_window is not None and last_window.get("turn_id_range"):
+                last_window_end = last_window["turn_id_range"][1]
+
+            if turn_id - last_window_end >= TURN_WINDOW_SIZE:
+                created = await self._create_turn_window(
+                    session_id=session_id,
+                    start_turn=last_window_end + 1,
+                    end_turn=turn_id,
+                    day=day,
+                    emitter=emitter,
+                )
+                result["turn_window_created"] = created
+        except Exception as exc:
+            logger.error("on_turn_complete trigger 1 평가 실패: %s", exc)
+
+        # ── 트리거 2 평가: daily_summary ([TIME_ADVANCE: day]) ──
+        if time_advance == "day":
+            try:
+                created = await self._create_daily_summary(
+                    session_id=session_id,
+                    day=day,
+                    emitter=emitter,
+                )
+                result["daily_summary_created"] = created
+            except Exception as exc:
+                logger.error("on_turn_complete trigger 2 평가 실패: %s", exc)
+
+        # ── short_term 슬롯 임계 확인 + 승격 ──
+        try:
+            await self._promote_oldest_if_needed(session_id, emitter=emitter)
+        except Exception as exc:
+            logger.error("on_turn_complete promote 실패: %s", exc)
+
+        return result
 
     async def on_scene_end(
         self,
         session_id: str,
         scene_turns: list[dict],
     ) -> None:
-        """씬 종료 시 Short-term 요약 삽입 + 필요 시 Long-term 승격.
+        """[DEPRECATED v0.2.10] 씬 종료 메타 태그 단일 트리거 진입점.
 
-        ARCHITECTURE §4.7 갱신 트리거:
-          1. SummaryService.summarize_scene() 호출 (Gemma 4, 현재 스텁)
-          2. 결과를 short_term_memory에 INSERT
-          3. short_term 슬롯이 임계(short_term_max_slots)를 초과하면 가장 오래된 항목을 long_term으로 승격
-
-        Args:
-            session_id: 현재 세션 ID
-            scene_turns: 씬을 구성하는 턴 dict 목록
+        v0.2.10에서 Gemma 트리거가 5턴 임계 + [TIME_ADVANCE: day] 2종으로 결박됨.
+        신규 진입점은 on_turn_complete(session_id, turn_id, day, time_advance, emitter).
+        호출자(orchestrator) 전환 후 제거 예정. 현재는 호출 시 no-op + 경고 로그.
         """
-        if self._memory_repo is None:
-            logger.warning("on_scene_end: memory_repo 미주입 — 건너뜀")
-            return
-
-        if not scene_turns:
-            return
-
-        # ── Step 1. 씬 요약 생성 ──
-        try:
-            summary_result = await self._summary.summarize_scene(scene_turns)
-        except NotImplementedError:
-            # 7단계 전 스텁 상태이므로 조용히 건너뜀
-            logger.debug("on_scene_end: SummaryService 스텁 — 건너뜀")
-            return
-        except Exception as exc:
-            logger.error("씬 요약 실패: %s", exc)
-            return
-
-        # ── Step 2. short_term_memory INSERT ──
-        try:
-            entry_data = {
-                "title": summary_result.get("title", ""),
-                "summary": summary_result.get("summary", ""),
-                "day": summary_result.get("day", 1),
-                "time_of_day": summary_result.get("time_of_day", "오후"),
-                "characters": summary_result.get("characters", []),
-                "turn_id_start": summary_result.get("turn_id_start", 0),
-                "turn_id_end": summary_result.get("turn_id_end", 0),
-            }
-            await self._memory_repo.add(
-                session_id=session_id,
-                tier="short_term",
-                entry=entry_data,
-            )
-            logger.info("short_term 항목 추가: session=%s", session_id)
-        except Exception as exc:
-            logger.error("short_term INSERT 실패: %s", exc)
-            return
-
-        # ── Step 3. 슬롯 임계 초과 시 가장 오래된 항목 long_term 승격 ──
-        await self._promote_oldest_if_needed(session_id)
+        logger.warning(
+            "on_scene_end is deprecated (v0.2.10). Use on_turn_complete instead. "
+            "session=%s scene_turns_count=%d",
+            session_id, len(scene_turns) if scene_turns else 0,
+        )
+        return
 
     # ────────────────────────────────────────────────────────────────
     # public: 사용자 메모리 편집 (ChromaDB 동기화)
@@ -909,13 +959,304 @@ class MemoryManager:
 
         return purged_st, purged_lt
 
-    async def _promote_oldest_if_needed(self, session_id: str) -> None:
+    async def _create_turn_window(
+        self,
+        session_id: str,
+        start_turn: int,
+        end_turn: int,
+        day: int,
+        emitter: Optional["SSEEmitter"] = None,
+    ) -> bool:
+        """5턴 임계 도달 시 short_term INSERT (trigger 1, v0.2.10).
+
+        ARCHITECTURE §3.4.1 트리거 1:
+          - 입력: 해당 5턴 원문
+          - 출력: short_term 슬롯 1개 (slot_type="turn_window")
+          - 슬롯 최상단 검색 키워드: "Day N. a-b턴"
+
+        Args:
+            session_id: 세션 ID
+            start_turn: 윈도우 시작 turn_id
+            end_turn: 윈도우 종료 turn_id (inclusive)
+            day: 현재 일자
+            emitter: SSEEmitter (memory_updated 발화용, None이면 미발화)
+
+        Returns:
+            True 성공, False 실패 (Gemma 미가용·repo 누락 등)
+        """
+        if self._turns_repo is None or self._memory_repo is None:
+            logger.warning("_create_turn_window: repo 미주입")
+            return False
+
+        try:
+            # 1. 범위 내 턴 조회 (turns_repo.get_working_context는 직전 N개만 조회 →
+            #    end_turn까지 N개 조회 후 start_turn 이상 필터)
+            range_size = end_turn - start_turn + 1
+            recent = await self._turns_repo.get_working_context(session_id, end_turn + 1)
+            scene_turns_raw = [
+                t for t in recent if start_turn <= t["turn_id"] <= end_turn
+            ]
+
+            if not scene_turns_raw:
+                logger.warning(
+                    "_create_turn_window: 범위 내 턴 없음 (session=%s, %d-%d)",
+                    session_id, start_turn, end_turn,
+                )
+                return False
+
+            # Gemma 입력 포맷 (role/content 쌍)
+            scene_turns: list[dict] = []
+            for t in scene_turns_raw:
+                scene_turns.append({"role": "user", "content": t["user_input"], **t})
+                scene_turns.append(
+                    {"role": "assistant", "content": t["assistant_response"], **t}
+                )
+
+            # 2. Gemma 요약 호출
+            try:
+                summary_result = await self._summary.summarize_scene(scene_turns)
+            except NotImplementedError:
+                logger.debug("_create_turn_window: SummaryService 스텁 — 건너뜀")
+                return False
+            except Exception as exc:
+                logger.error("_create_turn_window Gemma 호출 실패: %s", exc)
+                return False
+
+            # 3. summary 필드 — slot_type 박은 JSON 직렬화 (Forbidden 5 회피)
+            title = f"Day {day}. {start_turn}-{end_turn}턴"
+            summary_json = {
+                "title": title,
+                "summary": summary_result.get("summary", ""),
+                "characters": summary_result.get("characters", []),
+                "slot_type": SLOT_TYPE_TURN_WINDOW,
+                "day": day,
+                "turn_id_range": [start_turn, end_turn],
+            }
+
+            entry_data = {
+                "title": title,
+                "summary": json.dumps(summary_json, ensure_ascii=False),
+                "day": day,
+                "time_of_day": summary_result.get("time_of_day", "오후"),
+                "characters": summary_result.get("characters", []),
+                "turn_id_start": start_turn,
+                "turn_id_end": end_turn,
+            }
+            add_result = await self._memory_repo.add(
+                session_id=session_id,
+                tier="short_term",
+                entry=entry_data,
+            )
+            new_entry_id = add_result["entry_id"]
+
+            logger.info(
+                "turn_window INSERT: %s (session=%s, %d-%d턴)",
+                new_entry_id, session_id, start_turn, end_turn,
+            )
+
+            # 4. memory_updated SSE 송출 (API_SPEC §6.3.7)
+            if emitter is not None:
+                try:
+                    await emitter.emit_memory_updated(
+                        MemoryUpdatedPayload(
+                            tier="short_term",
+                            entry_id=new_entry_id,
+                            action="added",
+                            title=title,
+                            trigger="turn_window_threshold",
+                        )
+                    )
+                except Exception as exc:
+                    # SSE 발화 실패는 메모리 처리에 영향 X (로그만)
+                    logger.error("turn_window memory_updated SSE 실패: %s", exc)
+
+            return True
+
+        except Exception as exc:
+            logger.error("_create_turn_window 실패: %s", exc)
+            return False
+
+    async def _create_daily_summary(
+        self,
+        session_id: str,
+        day: int,
+        emitter: Optional["SSEEmitter"] = None,
+    ) -> bool:
+        """[TIME_ADVANCE: day] 감지 시 long_term 직행 INSERT (trigger 2, v0.2.10).
+
+        ARCHITECTURE §3.4.1 트리거 2:
+          - 입력 1: 직전 turn_window 이후 미요약 턴 원문
+          - 입력 2: 해당 일자(Day N)에 생성된 모든 turn_window 슬롯
+          - 출력: long_term 직행 INSERT (slot_type="daily_summary")
+          - 사유: daily_summary는 세션 전체 흐름 장치 → short_term 미경유
+          - 슬롯 최상단 검색 키워드: "Day N. 종합 요약"
+
+        Args:
+            session_id: 세션 ID
+            day: 종료되는 일자
+            emitter: SSEEmitter (memory_updated 발화용)
+
+        Returns:
+            True 성공, False 실패
+        """
+        if self._memory_repo is None or self._turns_repo is None:
+            logger.warning("_create_daily_summary: repo 미주입")
+            return False
+
+        try:
+            # 1. 직전 turn_window 이후 미요약 턴 조회
+            last_window = await self._memory_repo.get_latest_short_term_window(session_id)
+            last_window_end = -1
+            if last_window is not None and last_window.get("turn_id_range"):
+                last_window_end = last_window["turn_id_range"][1]
+
+            current_turn = await self._turns_repo.get_current_turn_id(session_id)
+
+            unsummarized_turns: list[dict] = []
+            if current_turn > last_window_end:
+                gap = current_turn - last_window_end
+                recent = await self._turns_repo.get_working_context(
+                    session_id, gap
+                )
+                unsummarized_turns = [
+                    t for t in recent if t["turn_id"] > last_window_end
+                ]
+
+            # 2. 해당 일자 모든 turn_window 슬롯 조회
+            day_windows = await self._memory_repo.get_short_term_by_day(
+                session_id=session_id,
+                day=day,
+                slot_type=SLOT_TYPE_TURN_WINDOW,
+            )
+
+            # 3. Gemma 호출 입력 조립
+            input_text = "[미요약 턴]\n"
+            if unsummarized_turns:
+                for t in unsummarized_turns:
+                    input_text += (
+                        f"턴 {t['turn_id']}: "
+                        f"{t['user_input']} / {t['assistant_response']}\n"
+                    )
+            else:
+                input_text += "(없음)\n"
+
+            input_text += "\n[일일 turn_window 슬롯들]\n"
+            if day_windows:
+                for w in day_windows:
+                    # summary는 JSON 문자열 (get_short_term_by_day 반환 dict 기준)
+                    raw_summary = w.get("summary")
+                    if isinstance(raw_summary, str):
+                        try:
+                            w_summary = json.loads(raw_summary)
+                        except json.JSONDecodeError:
+                            w_summary = {"title": w.get("title", ""), "summary": raw_summary}
+                    else:
+                        w_summary = raw_summary or {}
+                    input_text += (
+                        f"{w_summary.get('title', '')}: "
+                        f"{w_summary.get('summary', '')}\n"
+                    )
+            else:
+                input_text += "(없음)\n"
+
+            # 4. Gemma daily 요약 호출
+            try:
+                summary_result = await self._summary.summarize_daily(input_text, day)
+            except NotImplementedError:
+                logger.debug("_create_daily_summary: SummaryService 스텁 — 건너뜀")
+                return False
+            except Exception as exc:
+                logger.error("_create_daily_summary Gemma 호출 실패: %s", exc)
+                return False
+
+            # 5. summary JSON에 slot_type 박음 (Forbidden 5 회피)
+            title = f"Day {day}. 종합 요약"
+            summary_json = {
+                "title": title,
+                "summary": summary_result.get("summary", ""),
+                "characters": summary_result.get("characters", []),
+                "slot_type": SLOT_TYPE_DAILY_SUMMARY,
+                "day": day,
+            }
+
+            # 6. long_term 직행 INSERT
+            #    turn_id_start/end는 daily_summary 범위 (last_window_end+1 ~ current_turn)
+            #    last_window가 없으면 0부터 시작.
+            start_turn_marker = max(0, last_window_end + 1) if last_window_end >= 0 else 0
+            end_turn_marker = current_turn if current_turn >= 0 else 0
+            entry_data = {
+                "title": title,
+                "summary": json.dumps(summary_json, ensure_ascii=False),
+                "day": day,
+                "time_of_day": "밤",  # 일일 종료 시점 통상 표기
+                "characters": summary_result.get("characters", []),
+                "turn_id_start": start_turn_marker,
+                "turn_id_end": end_turn_marker,
+                "promoted_from": None,  # 직행이므로 promotion 아님
+            }
+            add_result = await self._memory_repo.add(
+                session_id=session_id,
+                tier="long_term",
+                entry=entry_data,
+            )
+            new_entry_id = add_result["entry_id"]
+
+            logger.info(
+                "daily_summary INSERT (long_term 직행): %s (session=%s, day=%d)",
+                new_entry_id, session_id, day,
+            )
+
+            # 7. ChromaDB embedding 추가 (entry_id 매칭 규칙 유지, Forbidden 6)
+            if self._embedding is not None:
+                try:
+                    metadata = {
+                        "day": day,
+                        "session_id": session_id,
+                        "slot_type": SLOT_TYPE_DAILY_SUMMARY,
+                    }
+                    self._embedding.add_entry(
+                        entry_id=new_entry_id,
+                        title=title,
+                        summary=summary_result.get("summary", ""),
+                        metadata=metadata,
+                    )
+                    logger.debug("ChromaDB daily_summary 추가: %s", new_entry_id)
+                except Exception as exc:
+                    logger.error("ChromaDB daily_summary 추가 실패: %s", exc)
+
+            # 8. memory_updated SSE 송출
+            if emitter is not None:
+                try:
+                    await emitter.emit_memory_updated(
+                        MemoryUpdatedPayload(
+                            tier="long_term",
+                            entry_id=new_entry_id,
+                            action="added",
+                            title=title,
+                            trigger="time_advance_day",
+                        )
+                    )
+                except Exception as exc:
+                    logger.error("daily_summary memory_updated SSE 실패: %s", exc)
+
+            return True
+
+        except Exception as exc:
+            logger.error("_create_daily_summary 실패: %s", exc)
+            return False
+
+    async def _promote_oldest_if_needed(
+        self,
+        session_id: str,
+        emitter: Optional["SSEEmitter"] = None,
+    ) -> None:
         """Short-term 슬롯이 임계를 초과하면 가장 오래된 항목을 Long-term으로 승격.
 
         ARCHITECTURE §4.7 갱신 트리거:
         - Short-term 슬롯이 short_term_max_slots를 초과할 때 발동
         - oldest 정렬로 가장 오래된 항목 조회 → long_term으로 이동
         - ChromaDB에도 embedding 추가 (entry_id = lt_NNN, Forbidden 6 규칙 유지)
+        - memory_updated SSE 발화 (trigger="slot_overflow", action="promoted")
         """
         try:
             st_result = await self._memory_repo.list_entries(
@@ -976,10 +1317,21 @@ class MemoryManager:
                     "promoted_from": oldest_entry_id,
                 }
                 try:
+                    # summary는 JSON 문자열 (slot_type 포함) → 텍스트만 추출해서 임베딩
+                    raw_summary = detail.get("summary", "")
+                    if isinstance(raw_summary, str):
+                        try:
+                            parsed = json.loads(raw_summary)
+                            text_for_embed = parsed.get("summary", raw_summary)
+                        except json.JSONDecodeError:
+                            text_for_embed = raw_summary
+                    else:
+                        text_for_embed = str(raw_summary)
+
                     self._embedding.add_entry(
                         entry_id=new_lt_id,
                         title=detail.get("title", ""),
-                        summary=detail.get("summary", ""),
+                        summary=text_for_embed,
                         metadata=metadata,
                     )
                     logger.debug("ChromaDB 승격 항목 추가: %s", new_lt_id)
@@ -993,6 +1345,21 @@ class MemoryManager:
                 entry_ids=[oldest_entry_id],
             )
             logger.info("short_term 원본 삭제(승격 후): %s", oldest_entry_id)
+
+            # memory_updated SSE 송출 (trigger="slot_overflow", action="promoted")
+            if emitter is not None:
+                try:
+                    await emitter.emit_memory_updated(
+                        MemoryUpdatedPayload(
+                            tier="long_term",
+                            entry_id=new_lt_id,
+                            action="promoted",
+                            title=detail.get("title", ""),
+                            trigger="slot_overflow",
+                        )
+                    )
+                except Exception as exc:
+                    logger.error("slot_overflow memory_updated SSE 실패: %s", exc)
 
         except Exception as exc:
             logger.error("_promote_oldest_if_needed 실패: %s", exc)
