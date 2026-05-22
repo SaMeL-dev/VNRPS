@@ -208,6 +208,75 @@ class MemoryRepository:
             "deleted_at": datetime.utcnow(),
         }
 
+    # ── Gemma 트리거 조회 (turn_window / daily_summary 슬롯) ──
+
+    async def get_latest_short_term_window(
+        self, session_id: str
+    ) -> dict | None:
+        """가장 최근 slot_type="turn_window" 슬롯 조회.
+
+        summary 컬럼은 JSON 직렬화된 Text. 파싱 후 slot_type 키로 필터링.
+        DB 쿼리는 created_at DESC 전체 조회 → Python 측 필터 순서로 처리.
+
+        Returns:
+            슬롯 dict (turn_id_range 포함) 또는 None (매칭 슬롯 없음).
+        """
+        stmt = (
+            select(ShortTermMemory)
+            .where(ShortTermMemory.session_id == session_id)
+            .order_by(ShortTermMemory.created_at.desc())
+        )
+        result = await self._session.execute(stmt)
+        rows = result.scalars().all()
+
+        for row in rows:
+            try:
+                parsed = json.loads(row.summary)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if parsed.get("slot_type") == "turn_window":
+                return self._to_full("short_term", row)
+
+        return None
+
+    async def get_short_term_by_day(
+        self, session_id: str, day: int, slot_type: str
+    ) -> list[dict]:
+        """특정 day + slot_type 필터링 조회.
+
+        short_term_memory 테이블에서 session_id + day 컬럼으로 1차 필터링 후
+        Python 측에서 summary JSON의 slot_type 키로 2차 필터링.
+
+        Args:
+            session_id: 세션 식별자.
+            day: 조회 대상 일차 (Integer).
+            slot_type: "turn_window" | "daily_summary". summary JSON의 slot_type 키 값.
+
+        Returns:
+            매칭 슬롯 list (created_at ASC). 매칭 없으면 빈 list.
+        """
+        stmt = (
+            select(ShortTermMemory)
+            .where(
+                ShortTermMemory.session_id == session_id,
+                ShortTermMemory.day == day,
+            )
+            .order_by(ShortTermMemory.created_at.asc())
+        )
+        result = await self._session.execute(stmt)
+        rows = result.scalars().all()
+
+        matched: list[dict] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row.summary)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if parsed.get("slot_type") == slot_type:
+                matched.append(self._to_full("short_term", row))
+
+        return matched
+
     # ── bulk helpers for branch copy ──
 
     async def copy_all(

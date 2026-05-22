@@ -230,6 +230,27 @@ class Orchestrator:
         )
         await self._sessions.increment_turn_count(session_id)
 
+        # ── 12.5. 메모리 트리거 (ARCHITECTURE §3.4.1 / API_SPEC §6.3.7) ──
+        # turn_window(5턴 임계) + daily_summary([TIME_ADVANCE: day]) 평가.
+        # 트레이드오프: 직렬 await(평균 5턴당 1회 Gemma 호출 비용 발생)이지만
+        # 다음 줄의 maybe_auto_revert가 trigger_result를 필요로 하므로
+        # asyncio.create_task fire-and-forget 불가.
+        trigger_result = await self._memory.on_turn_complete(
+            session_id=session_id,
+            turn_id=new_turn_id,
+            day=day,
+            time_advance=parsed.time_advance,
+            emitter=emitter,
+        )
+
+        # ── 12.6. scope=scene 자동 복귀 (ARCHITECTURE §4.6.1 / API_SPEC §5.8.2) ──
+        # scope=permanent 상태에서는 내부에서 no-op.
+        await self._llm.maybe_auto_revert(
+            time_advance=parsed.time_advance,
+            last_window_just_created=trigger_result.get("turn_window_created", False),
+            current_day=day,
+        )
+
         # ── 13. token_usage (debug 모드만) ──
         if debug_enabled:
             usage = self._llm.last_usage or {}

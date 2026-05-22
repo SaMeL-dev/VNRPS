@@ -61,11 +61,13 @@ class MemoryUpdatedPayload(BaseModel):
     entry_id: str
     action: Literal["added", "updated", "promoted", "deleted"]
     title: str
+    # v0.2.10: API_SPEC §6.3.7. 구 `scene_end_meta_tag`/`periodic` 폐기,
+    # `turn_window_threshold` / `time_advance_day` 신설 (ARCHITECTURE §3.4.1 트리거 2종).
     trigger: Literal[
-        "scene_end_meta_tag",
+        "turn_window_threshold",
+        "time_advance_day",
         "slot_overflow",
         "user_edit",
-        "periodic",
         "turn_edit",
         "turn_delete",
     ]
