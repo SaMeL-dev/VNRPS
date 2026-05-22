@@ -1,9 +1,9 @@
 # VNRPS Functional Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.0 (사용자 시나리오 초안 — MVP 16개 + Should-Have 4개 커버)
-> **Last Updated:** 2026-05-17
-> **참조 문서:** `ARCHITECTURE.md` v0.2.5, `API_SPEC.md` v0.2.0, `UI_SPEC.md` v0.1.0, `PERSONA.md`
+> **Version:** 0.1.1 (Gemma 트리거 명세 동기 반영 — S-02·S-15 표현 정합 + scope=scene 의미 명시)
+> **Last Updated:** 2026-05-22
+> **참조 문서:** `ARCHITECTURE.md` v0.2.10, `API_SPEC.md` v0.2.4, `UI_SPEC.md` v0.1.3, `PERSONA.md`
 
 ---
 
@@ -150,7 +150,9 @@
 12. LLM 응답 종료 직전 `[SUGGESTIONS: 옵션1|||옵션2|||옵션3]` 출력 → 백엔드 파싱 → `event: suggestions` 수신
 13. 프론트 SuggestionsBar가 옵션 3개(능청·도발·진중) chip으로 갱신 (토글 1 ON일 때만 노출)
 14. 백엔드가 turns 테이블에 신규 row INSERT (`user_input`, `assistant_response` 정제본, `assistant_response_raw` 원본, `day`, `time_of_day`, `turn_id`)
-15. 씬 종료 메타 태그 감지 시 백엔드가 Gemma 4 E4B에 비동기 요약 트리거 → 완료 시 `event: memory_updated` 수신 → MemoryEditor 열려 있으면 새로고침
+15. Gemma 4 E4B 트리거 발생 시 백엔드가 비동기 요약 호출 (ARCHITECTURE §3.4.1) → 완료 시 `event: memory_updated` 수신 → MemoryEditor 열려 있으면 새로고침
+    - 5턴 임계 도달 → short_term INSERT (`slot_type="turn_window"`, trigger=`turn_window_threshold`)
+    - `[TIME_ADVANCE: day]` 감지 → long_term 직행 INSERT (`slot_type="daily_summary"`, trigger=`time_advance_day`)
 16. `event: token_usage` 수신 (debug_mode 활성 시만) → DebugConsole의 Token Usage 탭 누적
 17. `event: turn_complete` 수신 → 프론트 SSE 연결 종료 + 입력창 활성 + 자동 스크롤 (`endRef.scrollIntoView`)
 
@@ -174,7 +176,7 @@
 - **씬 종료 직후 사용자가 즉시 Regenerate 클릭 (S-08)**: 자동 요약 lock 보류, 후보 풀 진입
 - **사용자가 응답 도중 페이지 새로고침**: SSE 연결 끊김 → 해당 턴 폐기, `GET /scene/state`로 직전 정착 상태 복원, 사용자가 입력 재시도
 
-**검증 항목**: VC-02 (TTS 첫 fragment latency), VC-03 (SDXL 생성 시간), VC-04 (매 턴 GPU 안정성), VC-05 (추천답변 활성 시 메인 답변 길이 영향), VC-06 (이미지 사후 도착 자연스러움), VC-07 (Gemma 4 CPU 추론 속도), VC-08 (bge-m3 한국어 검색 품질), VC-09 (4계층 RAM 사용량), VC-10 (이중 `——` TTS 톤), VC-11 (`[CREATE_IMG]` 안정 출력), VC-12 (`[SUGGESTIONS]` 안정 출력), VC-13 (Day 자동 부여 100턴 안정성)
+**검증 항목**: VC-02 (TTS 첫 fragment latency), VC-03 (SDXL 생성 시간), VC-04 (매 턴 GPU 안정성), VC-05 (추천답변 활성 시 메인 답변 길이 영향), VC-06 (이미지 사후 도착 자연스러움), VC-07 (Gemma 4 CPU 추론 속도), VC-08 (bge-m3 한국어 검색 품질), VC-09 (4계층 RAM 사용량), VC-10 (이중 `——` TTS 톤), VC-11 (`[CREATE_IMG]` 안정 출력), VC-12 (`[SUGGESTIONS]` 안정 출력), VC-13 (Day 자동 부여 100턴 안정성), **VC-21 (Gemma 트리거 정합성 — v0.1.1 신규: 5턴 임계 발생 시 turn_window 먼저 → 같은 턴에 `[TIME_ADVANCE: day]` 도달하면 daily_summary 후속 순서)**
 
 ---
 
@@ -700,6 +702,7 @@
 6. 사용자에게 3개 선택지 제시:
    - [재시도]: 동일 입력으로 Claude 다시 호출 → S-02 재진입 (재거부 가능)
    - [Gemini로 전환]: `POST /llm/switch {provider: "gemini", scope: "scene"}` 호출 → 설정 갱신 후 동일 입력으로 자동 재호출 (Gemini는 Safety BLOCK_NONE 설정으로 NSFW 영역 자유도 높음)
+     → 씬 종료(ARCHITECTURE §3.4.1: 5턴 임계 OR `[TIME_ADVANCE: day]`) 시점에 자동 Claude 복귀
    - [응답 건너뛰기]: 백엔드가 빈 응답으로 턴 종료 처리 (assistant_response 빈 문자열, turns 테이블에 정착)
 7. 사용자가 [Gemini로 전환] 선택 → 프론트가 `POST /llm/switch` 호출 → 응답으로 새 provider 정보 받음 → 자동으로 S-02 재시도 (Gemini로)
 8. Gemini 응답 정상 도착 → S-02의 step 6 이후 동일 흐름
@@ -1053,3 +1056,4 @@ ARCHITECTURE.md §7.1 Phase 1 완료 기준을 시나리오 ID로 매핑. 통합
 | 날짜 | 버전 | 변경 사항 |
 | --- | --- | --- |
 | 2026-05-17 | 0.1.0 | **최초 작성 (Phase 1 MVP 사용자 시나리오 명세 확정)**:<br>- 시나리오 분류 9개 그룹 (Onboarding · Core Loop · Settings · Regen · Turn Edit · Branch · Memory Edit · Error Recovery · Debug · Session)<br>- 시나리오 20개 명세 (MVP 커버 16개 + Should-Have 커버 4개)<br>- 각 시나리오 7개 필드 (트리거·전제·흐름·후제·영향 컴포넌트·에러 케이스·검증 항목)<br>- 시나리오 매트릭스 (스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증 항목)<br>- Phase 1 완료 기준 시나리오 버전 매핑<br>- 참조: ARCHITECTURE v0.2.5, API_SPEC v0.2.0, UI_SPEC v0.1.0, PERSONA.md |
+| 2026-05-22 | 0.1.1 | **ARCHITECTURE v0.2.10 Gemma 트리거 명세화 + API_SPEC v0.2.4 정합 반영**:<br>**S-02 step 15 표현 갱신**: "씬 종료 메타 태그 감지 시" → 트리거 2종 분기 명시 (5턴 임계 `turn_window_threshold` + `[TIME_ADVANCE: day]` `time_advance_day`)<br>**S-15 step 6 scope 의미 명시**: `scope: "scene"` 박힌 줄에 자동 복귀 트리거 명세 추가 (5턴 임계 OR `[TIME_ADVANCE: day]`)<br>**S-02 검증 항목에 VC-21 신규 추가**: Gemma 트리거 정합성 — 두 트리거 동시 발생 시 `turn_window` 먼저 → `daily_summary` 후속 순서 확인<br>**참조 버전 헤더 갱신**: ARCHITECTURE v0.2.5 → v0.2.10, API_SPEC v0.2.0 → v0.2.4, UI_SPEC v0.1.0 → v0.1.3<br>**비기능 패치**: 본문 결정·시나리오 추가 없음. 트리거 표현 정합화 + 검증 항목 1건 추가 |

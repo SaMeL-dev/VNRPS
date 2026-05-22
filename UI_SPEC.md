@@ -1,7 +1,7 @@
 # VNRPS UI Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.2 (§6.2 접힘 모드 SoT 갱신 + 9-A compliance 정합 보정 누락분 기록)
+> **Version:** 0.1.3 (Gemma 트리거 명세 동기 반영 — §6.11 Memory 탭 slot_type 표시 + §6.12 LLMSwitcher 라벨 정확화)
 > **Last Updated:** 2026-05-22
 > **참조 문서:** `ARCHITECTURE.md` (§3.1, §4.13~4.15), `API_SPEC.md` (§5, §6), `DESIGN.md` (Portal Style Reference)
 > **베이스 자산:** `vnrps-template.zip` (사멜 직접 정리본, Lovable 생성)
@@ -1215,9 +1215,11 @@ type SettingsContextValue = {
 - 누적 합계 + 비용 추정 (모델별 단가)
 - 그래프 (Recharts LineChart, 옵션)
 
-**4. Memory 탭**
+**4. Memory 탭** (v0.1.3 갱신)
 - 현재 working_context 윈도우 내용
-- 마지막 Gemma 4 요약 호출 결과
+- short_term 슬롯: `slot_type` 라벨 표시 (`turn_window` / `daily_summary` 구분, ARCHITECTURE §3.4.1 정합)
+- long_term 슬롯: `"Day N"` 키워드 grep 입력창 + ChromaDB k-NN 검색 양방향
+- 마지막 Gemma 4 요약 호출 결과 (`trigger` 종류 표기: `turn_window_threshold` / `time_advance_day`)
 - ChromaDB 검색 결과 top-5 (직전 턴 기준)
 
 **5. SSE Stream 탭**
@@ -1254,9 +1256,9 @@ type SettingsContextValue = {
 - 본문: 안내문 + Radio 그룹
   - ◉ Claude Opus 4.7 (메인) — "라나 캐릭터 연기에 최적화"
   - ○ Gemini 2.0 Flash (보조) — "Safety 우회, NSFW 자유도 높음"
-- 변경 범위 Radio:
-  - ◉ 이 씬에 한정 — "다음 씬 종료 시 Claude로 복귀"
-  - ○ 영구 변경 — "config.yaml에 저장"
+- 변경 범위 Radio (v0.1.3 갱신, ARCHITECTURE §3.4.1 / §4.6.1 정합):
+  - ◉ 이 씬에 한정 (`scope: "scene"`) — "5턴 후 또는 다음날 시작 시 Claude로 자동 복귀"
+  - ○ 영구 변경 (`scope: "permanent"`) — "config.yaml에 저장, 사용자 명시 재전환 시까지 유지"
 - 푸터: pill-ghost "취소" + pill-primary "전환"
 
 **API 매핑**
@@ -1606,6 +1608,13 @@ Tailwind 기본 브레이크포인트 사용:
 - 수정 1 — §7 헤더 카운트 (L1370) §6.2 → §6.3, 이벤트 16종 -> 17종
 - 수정 2 — §7.2 헤더 (L1386) 7.2 Regenerate 이벤트 (3종) -> (신규 2종 + 재사용 4종)
 - 수정 3 — §7.4 헤더 + error 행 추가 (L1405~L1410) | `error` |
+
+### v0.1.3 (2026-05-22) — Gemma 트리거 명세 동기 반영
+- **§6.11 DebugConsole Memory 탭 보강**: `slot_type` 라벨 표시 (`turn_window` / `daily_summary`), `"Day N"` 키워드 grep 입력창, Gemma 4 `trigger` 종류 표기 (`turn_window_threshold` / `time_advance_day`)
+- **§6.12 LLMSwitcher 변경 범위 Radio 라벨 정확화**:
+  - "이 씬에 한정" → `scope: "scene"` 명시 + "5턴 후 또는 다음날 시작 시 Claude로 자동 복귀" 의미 명시
+  - "영구 변경" → `scope: "permanent"` 명시 + "사용자 명시 재전환 시까지 유지" 의미 명시
+- **참조 버전 헤더 갱신**: ARCHITECTURE v0.2.8 → v0.2.10, API_SPEC v0.2.3 → v0.2.4
 
 ### v0.1.2 (2026-05-22) — §6.2 접힘 모드 SoT 갱신 + 9-A compliance 보정 누락분 기록
 **§6.2 SessionSidebar 접힘 모드 갱신 (9-B 산출물 정합화)**

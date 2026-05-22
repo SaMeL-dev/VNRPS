@@ -1,7 +1,7 @@
 # VNRPS Architecture
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.9 (§5.1 frontend 폴더 트리에 `SidebarContext.tsx` 등재 — 9-B 산출물 정합화)
+> **Version:** 0.2.10 (Gemma 4 트리거 명세화 + 메타 태그 4종 확장 + scope=scene 결박 + SoT 정합 추가 정정)
 > **Last Updated:** 2026-05-22
 > **Status:** Architecture Draft (Phase 1: 라나 단일 캐릭터 MVP)
 
@@ -289,7 +289,15 @@ sequenceDiagram
 **책임 범위**
 - LLM·TTS·이미지 생성기·메모리 매니저 오케스트레이션
 - 컨텍스트 조립 (메모리 매니저 결과 통합)
-- LLM 응답 파싱 (메타 태그 3종 분리: `[CREATE_IMG]`, `[IMG]`, `[SUGGESTIONS]`)
+- LLM 응답 파싱 (메타 태그 4종 분리, v0.2.10 갱신: `[CREATE_IMG]`, `[IMG]`, `[SUGGESTIONS]`, `[TIME_ADVANCE]`)
+  - `[CREATE_IMG: <prompt>]` — 매 턴 첫 줄, ComfyUI 이미지 생성 트리거
+  - `[IMG]` — 본문 내 이미지 placeholder (백엔드 처리 후 본문에서 제거)
+  - `[SUGGESTIONS: a\|\|\|b\|\|\|c]` — 매 턴 마지막 줄, 추천답변 3종
+  - `[TIME_ADVANCE: <unit>]` (v0.2.10 신규) — 시간 경과 명시
+    - `<unit>` 값: `morning` | `afternoon` | `evening` | `night` | `day`
+    - 시간대 4종(`morning`/`afternoon`/`evening`/`night`): `turns.time_of_day` 갱신만 (Gemma 미호출)
+    - `day`: 날짜 전환 → Gemma 4 일일 요약 트리거 (long_term INSERT, §3.4.1 트리거 2)
+    - LLM 출력 가이드는 `PERSONA.md` [메타 태그 출력 규칙] 절 참조
 - voice_mode에 따른 TTS 텍스트 전처리
 - 매 턴 ComfyUI 호출 + 늦게 도착한 이미지 사후 삽입 처리
 - 추천답변 메타 태그 파싱 + SSE 송출
@@ -426,8 +434,8 @@ REFUSAL_PATTERNS = [
 | 계층 | 형태 | 갱신 트리거 | 사용 시점 |
 |---|---|---|---|
 | **Working Context** | 직전 N턴 **원문 대화** (요약 X) | 매 턴 | 매 턴 LLM 호출 시 messages 배열 직접 주입 |
-| **Short-term Memory** | 직전 씬 단위 요약 (4~6 슬롯) | 씬 종료 메타 태그 발생 시 | 매 턴 LLM 호출 시 시스템 프롬프트 주입 |
-| **Long-term Memory** | 전체 사건사 (embedding 저장소) | Short-term 슬롯 임계 초과 → 가장 오래된 항목 승격 | 현재 입력과 의미 유사 top-5만 검색해 주입 |
+| **Short-term Memory** | 씬 단위 요약 (4~6 슬롯, slot_type="turn_window") | 5턴 임계 도달 시 자동 트리거 (§3.4.1) | 매 턴 LLM 호출 시 시스템 프롬프트 주입 |
+| **Long-term Memory** | 일일 결과 요약(slot_type="daily_summary") + 승격된 turn_window | [TIME_ADVANCE: day] 메타 태그 감지 시 daily_summary 직행 INSERT (§3.4.1), short_term 임계 초과 시 turn_window 승격 | k-NN 검색, "Day N" 키워드 검색 가능 |
 | **Relations / Goals** | 캐릭터 관계·정체성·목표 카드 | 사용자 명시 트리거 + 주기적 자동 갱신 | 매 턴 항상 시스템 프롬프트 주입 |
 
 **Working Context 정의 (v0.2.3 갱신)**
@@ -530,6 +538,38 @@ class MemoryEntry:
    → 그대로 유지. 후속 턴까지 바꿔야 할 정도의 변경이라면 사용자가 분기 기능을 사용하는 게 자연스럽다는 UX 판단.
 
 상세 동작은 4.14 (턴 편집·삭제 정책) 참조.
+
+### 3.4.1 씬(Scene) 정의 — Gemma 4 호출 트리거 (v0.2.10 신규)
+
+"씬"은 측정 가능한 기준 2종의 OR 조건으로 결박. 모호한 "분위기 전환" 개념 폐기.
+
+**트리거 1 — 5턴 임계 (turn_window)**
+- 직전 short_term 슬롯 생성 후 5턴 누적 시 자동 발생
+- 입력: 해당 5턴 원문 + 직전 working_context
+- 출력: short_term 슬롯 1개 (`slot_type="turn_window"`)
+- 슬롯 최상단 검색 키워드: `"Day N. a-b턴"` (예: `"Day 2. 26-30턴"`)
+
+**트리거 2 — 시간 경과 [TIME_ADVANCE: day] 메타 태그**
+- LLM이 응답 중 `[TIME_ADVANCE: day]` 메타 태그 출력 시 발생
+- 입력 1: 직전 short_term 슬롯 이후 미요약 턴 원문
+- 입력 2: 해당 일자(Day N)에 생성된 모든 turn_window 슬롯
+- 출력: long_term 직행 INSERT (`slot_type="daily_summary"`)
+  - 사유: daily_summary는 세션 전체 흐름 장치이므로 short_term이 아닌 long_term에 보관
+  - 검색: ChromaDB k-NN + "Day N" 키워드 grep 양방향 지원
+- 슬롯 최상단 검색 키워드: `"Day N. 종합 요약"` (예: `"Day 2. 종합 요약"`)
+
+**트리거 충돌 처리**
+- 두 트리거가 같은 턴에 발생 시: 트리거 1 먼저 (turn_window 생성) → 트리거 2 (daily_summary가 방금 생성된 turn_window 포함하여 요약).
+
+**시간대 메타 태그 ([TIME_ADVANCE: morning|afternoon|evening|night])**
+- Gemma 호출 트리거 **아님**
+- `turns` 테이블의 `time_of_day` 컬럼만 갱신 (메모리 작업 없음)
+- 사용자 진행 UX 보조용
+
+**slot_type 구현 (Forbidden 5 회피)**
+- `short_term_memory` / `long_term_memory` 테이블 스키마 변경 없음
+- `summary` JSON 필드 안에 `"slot_type": "turn_window" | "daily_summary"` 키 박음
+- memory_repo의 조회 메서드가 JSON 필드 파싱하여 분기
 
 ### 3.5 TTS Dispatcher
 
@@ -807,6 +847,19 @@ MVP에서는 모든 캐릭터가 라나 보이스 사용. 캐릭터별 보이스
 - Claude 거부 감지 → 1회 retry → 재거부 시 사용자 선택 UI
 - 사용자 선택: 재시도 / Gemini 전환 (씬 단위 또는 영구) / 응답 건너뛰기
 
+### 4.6.1 LLM 전환 범위 (scope 필드 정의, v0.2.10 신규)
+
+`POST /llm/switch`의 scope 필드(API_SPEC §5.8.2):
+
+| scope 값 | 의미 | 자동 복귀 트리거 |
+|---|---|---|
+| `permanent` | 영구 전환 | 사용자 명시 재전환 시까지 (config.yaml 갱신) |
+| `scene` | 현재 씬 종료까지 전환 | §3.4.1 트리거 1 또는 2 중 먼저 발생 |
+
+scene 정의는 §3.4.1 참조 (5턴 임계 OR `[TIME_ADVANCE: day]`).
+
+note: v0.2.4까지 API_SPEC §5.8.2가 `single_turn` 표기, SPEC.md S-15가 `scene` 표기로 모순 상태였음. v0.2.10에서 `scene` 통일.
+
 ### 4.7 메모리 시스템: 4계층 + 시간축 시스템 부여 (v0.2.0 유지)
 
 **결정:** Working / Short-term / Long-term / Relations·Goals 4계층 + 시간축 백엔드 자동 부여
@@ -814,7 +867,7 @@ MVP에서는 모든 캐릭터가 라나 보이스 사용. 캐릭터별 보이스
 **근거 (크랙 약점 보완)**
 - Day 표기 버그: 시간축을 LLM에게 맡기지 않고 시스템 자동 태깅으로 차단
 - 200턴 환각: embedding 의미 검색으로 누락 사건 재주입
-- 요약 갱신 주기 불투명: 씬 종료 메타 태그 기반 명시 트리거
+- 요약 갱신 주기 불투명: §3.4.1 트리거 2종(5턴 임계 OR [TIME_ADVANCE: day]) 기반 명시 트리거 (v0.2.10 갱신)
 - 메인 LLM 환각 책임 분산: 요약 전용 별도 LLM 호출 (Gemma 4 E4B)
 
 **자원 분배**
@@ -1533,3 +1586,4 @@ PERSONA.md 자체가 .gitignore되므로 변경 이력은 본 부록에 누적.
 | 2026-05-20 | 0.2.7 | **§5.1 frontend 폴더 트리 정합화** (compliance-agent 자동 수정 항목 인계):<br>**신규 폴더·파일 반영** (PR #3 8단계 + PR #4 SoT 정합화 산출물):<br>- `src/routes/` — UI_SPEC §4.2 파일 기반 라우팅 (`__root.tsx`, `index.tsx`, `story.$id.tsx`, `play.$id.tsx`)<br>- `src/data/` — UI_SPEC §4.3·§4.4 MVP 정적 mock (`mockSessions.ts`, `stories.ts`)<br>- `src/styles.css` — UI_SPEC §3.1 디자인 토큰 1차 SoT (구 `index.css` 리네임)<br>- `src/routeTree.gen.ts` — vite 플러그인 자동 생성 (`.gitignore` 추적 차단)<br>- `components/SiteHeader.tsx` — UI_SPEC §6.1 글로벌 내비게이션 바<br>- `components/SessionSidebar.tsx` — UI_SPEC §6.2 좌측 세션 사이드바<br>**기존 항목 갱신 표기**:<br>- `App.tsx` — RouterProvider 단일 슬림화 (코드 기반 라우팅 제거)<br>- `vite.config.ts` — `@tanstack/router-vite-plugin` (`tanstackRouterGenerator`) 등록<br>**SiteHeader 글로벌 마운트 결정** (compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>- `__root.tsx`에 글로벌 마운트 + `/play/*` 라우트는 `useRouterState` pathname 매치로 hidden (Play는 자체 Story Head Bar 사용)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
 | 2026-05-22 | 0.2.8 | **§5.1 backend 폴더 트리 정합화** (9단계-A compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>**신규 항목 반영** (9단계-A Regenerate / Turn Edit / Branch 산출물):<br>- `backend/vnrps/api/` — FastAPI 라우터 분할 폴더 (실구현 정합화)<br>  - `deps.py` — 의존성 주입 (RequestContext, get_services)<br>  - `scene.py` — `/scene/*` (turn, state, regenerate, regenerate/select, branch)<br>  - `turn.py` — `/turn/edit`, `/turn/delete` (v0.2.8 신규 라우터)<br>  - `memory.py` — `/memory/*`<br>**기존 항목 정정**:<br>- `schemas/regen.py` 제거 — 실구현은 `schemas/turn.py`에 통합(Turn 도메인 응집성 우선)<br>- `schemas/turn.py` v0.2.8 갱신 표기: Regenerate / Branch 요청·응답 통합<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 (api/는 사실상 라우터 분할 필수 패턴, schemas는 도메인 응집을 위해 turn.py로 통합 유지) |
 | 2026-05-22 | 0.2.9 | **§5.1 frontend 폴더 트리 정합화** (9단계-B compliance-agent 자동 수정 항목 인계):<br>**신규 항목 반영** (9단계-B SidebarContext 산출물):<br>- `frontend/src/contexts/SidebarContext.tsx` 신규 — 사이드바 `collapsed` 상태 전역 공유 + `localStorage` 영속화 (UI_SPEC §6.2 A안 채택 결과)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
+| 2026-05-22 | 0.2.10 | **Gemma 4 호출 트리거 명세화** (MUST-HAVE, v0.2.4까지 "씬 종료 메타 태그" 표현만 박혀있고 명세 부재였던 영역 결박):<br>**§3.4.1 씬(Scene) 정의 신규** — 측정 가능한 기준 2종 OR 조건:<br>- 트리거 1: 5턴 임계 → `slot_type="turn_window"` short_term INSERT, 키워드 `"Day N. a-b턴"`<br>- 트리거 2: `[TIME_ADVANCE: day]` 메타 태그 → `slot_type="daily_summary"` **long_term 직행 INSERT**, 키워드 `"Day N. 종합 요약"`<br>- 두 트리거 동시 발생 시: turn_window → daily_summary 순서 (daily_summary가 방금 생성된 turn_window 포함)<br>- 시간대 메타 태그(`morning`/`afternoon`/`evening`/`night`): Gemma 미호출, `turns.time_of_day` 갱신만<br>- `slot_type`은 `summary` JSON 필드 키로 박음 (Forbidden 5 회피, 스키마 변경 X)<br>**§3.2 메타 태그 4종으로 확장** (구 3종 → 4종):<br>- `[TIME_ADVANCE: morning\|afternoon\|evening\|night\|day]` 신규<br>- LLM 출력 가이드는 `PERSONA.md` [메타 태그 출력 규칙] 절 참조<br>**§4.6.1 LLM 전환 scope 정의 신규**:<br>- `permanent` (config.yaml 갱신, 사용자 명시 재전환 시까지) / `scene` (씬 종료 시 자동 복귀)<br>- v0.2.4까지 API_SPEC `single_turn` ↔ SPEC.md `scene` 모순 상태였던 부분 `scene`으로 통일<br>**§3.4 Short-term / Long-term Memory 행 갱신**: 트리거·슬롯 형태 명세 §3.4.1 정합화<br>**§4.7 표현 정정**: "씬 종료 메타 태그 기반" → "§3.4.1 트리거 2종 기반"<br>**비기능 패치 성격**: 본문 결정 추가(트리거 명세, scope 결박, 메타 태그 4종), 구조 변경 0건. memory_updated SSE trigger enum 갱신은 API_SPEC v0.2.4에서 정합. 백엔드/프론트엔드 코드 정합은 다음 단계(10단계 또는 후속 인계)에서 진행 |

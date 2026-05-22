@@ -1,7 +1,7 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.3 (§11.6 Repository 인터페이스에 `copy_across_db` 시그니처 추가 — Branch 크로스-DB 복사 정합화)
+> **Version:** 0.2.4 (scope=scene 결박 + memory_updated trigger enum 재정의 + summary JSON slot_type 명세 + debug 세부 필드 보강)
 > **Last Updated:** 2026-05-22
 > **참조 문서:** `ARCHITECTURE.md`
 
@@ -624,12 +624,25 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 }
 ```
 
+또는 거부 직후 씬 단위 임시 전환:
+```json
+{
+  "target_provider": "gemini",
+  "scope": "scene"
+}
+```
+주석: "5턴 임계 도달 또는 `[TIME_ADVANCE: day]` 감지 시 자동 복귀."
+
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `target_provider` | enum | ✓ | `"claude"` \| `"gemini"` |
-| `scope` | enum | ✗ | `"permanent"`(기본) \| `"single_turn"` |
+| `scope` | enum | ✗ | `"permanent"`(기본) \| `"scene"` |
 
-`single_turn`은 거부 시 일회성 전환. 다음 턴부터 자동 복귀.
+`scene`은 현재 씬 종료 시까지 전환 유지 (v0.2.4 갱신, 구 `single_turn` 폐기). 씬 종료 트리거는 ARCHITECTURE §3.4.1 정의 정합:
+- 5턴 임계 도달 (turn_window 생성 시점)
+- `[TIME_ADVANCE: day]` 메타 태그 감지 시 (daily_summary 생성 시점)
+
+위 2종 중 먼저 발생하는 시점에 자동 복귀.
 
 #### 5.8.3 응답 (200)
 ```json
@@ -641,6 +654,7 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 ```
 
 `scope: "permanent"`는 `config.yaml`의 `llm.active_provider`도 갱신.
+`scope: "scene"`은 메모리 상태(`llm_adapter`의 `scope_state`)만 갱신, `config.yaml` 미수정. 씬 종료 시 원래 provider로 자동 복귀.
 
 ---
 
@@ -1607,8 +1621,8 @@ retry: <optional_reconnect_ms>
   "tier": "short_term",
   "entry_id": "st_007",
   "action": "added",
-  "title": "급식실 식사",
-  "trigger": "scene_end_meta_tag"
+  "title": "Day 2. 26-30턴",
+  "trigger": "turn_window_threshold"
 }
 ```
 
@@ -1618,9 +1632,17 @@ retry: <optional_reconnect_ms>
 | `entry_id` | string | 신규 또는 변경 엔트리 |
 | `action` | enum | `"added"` \| `"updated"` \| `"promoted"` \| `"deleted"` |
 | `title` | string | 엔트리 title (UI 토스트 표시용) |
-| `trigger` | enum | `"scene_end_meta_tag"` \| `"slot_overflow"` \| `"user_edit"` \| `"periodic"` |
+| `trigger` | enum | `"turn_window_threshold"` \| `"time_advance_day"` \| `"slot_overflow"` \| `"user_edit"` \| `"turn_edit"` \| `"turn_delete"` |
 
-`promoted`는 short_term → long_term 승격 시.
+**trigger 의미 (v0.2.4 갱신, ARCHITECTURE §3.4.1 정합)**
+- `turn_window_threshold` — 5턴 임계 도달, short_term INSERT (`slot_type="turn_window"`)
+- `time_advance_day` — `[TIME_ADVANCE: day]` 감지, long_term 직행 INSERT (`slot_type="daily_summary"`)
+- `slot_overflow` — short_term 슬롯 임계 초과 → 가장 오래된 `turn_window`의 long_term 승격
+- `user_edit` — 사용자 메모리 직접 수정 (`POST /memory/edit`)
+- `turn_edit` — 사용자 턴 편집 → 영향받은 메모리 재요약
+- `turn_delete` — 사용자 턴 삭제 → 영향받은 메모리 재요약 또는 cascade purge
+
+`promoted`는 short_term → long_term 승격 시. v0.2.4 이전 enum 값 `"scene_end_meta_tag"` / `"periodic"` 폐기 (전자는 trigger 1/2 분기로 대체, 후자는 5턴 임계가 의미 포괄).
 
 #### 6.3.8 `token_usage`
 ```json
@@ -2034,11 +2056,21 @@ async def summarize_scene(scene_turns: list[dict]) -> dict:
         return json.loads(result["message"]["content"])
 ```
 
-**호출 시점**: 씬 종료 메타 태그 감지 시 비동기. 사용자 체감 0.
+**호출 시점** (v0.2.4 갱신, ARCHITECTURE §3.4.1 정합, 2종 OR):
+
+1. **5턴 임계** — 직전 short_term 슬롯 생성 후 5턴 누적 시
+   - `turns` 테이블의 마지막 `turn_id` - 직전 turn_window의 `turn_id_range[1]` >= 5 조건
+   - 출력: short_term 슬롯 1개 (`slot_type="turn_window"`, `"Day N. a-b턴"` 키워드 박음)
+
+2. **시간 경과 `[TIME_ADVANCE: day]`** — LLM 응답에서 메타 태그 감지 시
+   - `parser/meta_tags.py`가 `[TIME_ADVANCE: day]` 토큰 발견 시 Memory Manager에 시그널
+   - 출력: long_term 직행 INSERT (`slot_type="daily_summary"`, `"Day N. 종합 요약"` 키워드)
+
+비동기 호출, 사용자 체감 0 (UX 블로킹 X).
 
 **자원**: CPU 추론, RAM ~3-4GB, 호출당 5-15초.
 
-**에러 처리**: Ollama 다운 시 short_term 갱신 실패. `error` 이벤트(`stage: memory`, `fatal: false`) 후 다음 씬 종료 시 재시도.
+**에러 처리**: Ollama 다운 시 short_term/long_term 갱신 실패. `error` 이벤트(`stage: memory`, `fatal: false`) 후 다음 트리거 시 재시도.
 
 ### 7.6 ChromaDB (embedding 검색)
 
@@ -2516,7 +2548,15 @@ class MemoryUpdatedPayload(BaseModel):
     entry_id: str
     action: Literal["added", "updated", "promoted", "deleted"]
     title: str
-    trigger: Literal["scene_end_meta_tag", "slot_overflow", "user_edit", "periodic", "turn_edit", "turn_delete"]
+    trigger: Literal[
+        "turn_window_threshold",
+        "time_advance_day",
+        "slot_overflow",
+        "user_edit",
+        "turn_edit",
+        "turn_delete",
+    ]
+    # v0.2.4 갱신: scene_end_meta_tag → turn_window_threshold / time_advance_day로 분기, periodic 폐기
 
 class TokenUsagePayload(BaseModel):
     input_tokens: int
@@ -2655,7 +2695,14 @@ class BranchConfig(BaseModel):
 class UserConfig(BaseModel):
     active: str = "local"
 
-# (MemoryConfig, DebugConfig, StoryConfig, SessionConfig, NSFWConfig 동일 패턴)
+class DebugConfig(BaseModel):
+    """v0.2.4 명시화: UI_SPEC §6.10 SettingsPanel + §6.11 DebugConsole 정합"""
+    enabled: bool = False                # 디버그 콘솔 활성. 하위 토글의 마스터 스위치
+    log_prompts: bool = False            # DebugConsole Prompts 탭 활성 (시스템 프롬프트 노출). enabled=true 종속
+    log_token_usage: bool = False        # token_usage SSE 송출. enabled=true 종속
+    expose_max_tokens: bool = False      # 시스템 프롬프트 토큰 카운트를 UI에 노출
+
+# (MemoryConfig, StoryConfig, SessionConfig, NSFWConfig 동일 패턴)
 
 class AppSettings(BaseModel):
     llm: LLMConfig
@@ -2739,11 +2786,35 @@ class LongTermMemory(Base):
     characters = Column(Text, nullable=False)
     turn_id_start = Column(Integer, nullable=False)
     turn_id_end = Column(Integer, nullable=False)
-    promoted_from = Column(String, nullable=True)  # 원래 short_term entry_id
+    promoted_from = Column(String, nullable=True)  # 원래 short_term entry_id (turn_window 승격 시)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     edited_by_user = Column(Boolean, default=False)
+```
 
+**`summary` JSON 필드 구조 (v0.2.4 명시화, ARCHITECTURE §3.4.1 정합)**
+
+`summary` 컬럼은 `Text` 타입이지만 내용은 JSON 직렬화 텍스트. 다음 구조:
+
+```json
+{
+  "title": "Day N. a-b턴",
+  "summary": "...",
+  "characters": ["..."],
+  "slot_type": "turn_window" | "daily_summary",
+  "day": 2,
+  "time_of_day": "오후",
+  "turn_id_range": [a, b]
+}
+```
+
+`slot_type` 키 정책:
+- `"turn_window"` — 5턴 임계 트리거로 생성. `short_term_memory` 테이블에만 INSERT
+- `"daily_summary"` — `[TIME_ADVANCE: day]` 트리거로 생성. **`long_term_memory` 테이블에 직접 INSERT** (short_term 경유 X)
+
+스키마 변경 없음. 컬럼 추가 없음. JSON 필드 인터프리테이션만 분기 (Forbidden 5 회피).
+
+```python
 class Relation(Base):
     """캐릭터 관계 카드"""
     __tablename__ = "relations"
@@ -3036,3 +3107,4 @@ Branch 실패 케이스 (v0.2.0 신규):
 | 2026-05-18 | 0.2.1 | §6.2 헤더의 "Regenerate 3종" 표기를 "Regenerate 2종(재사용 4종 별도)"으로 보정. API_SPEC §8.1 L2106 첫줄 "다음 8개 섹션을 순서대로 연결한 단일 문자열" -> 9개로 보정.
 | 2026-05-20 | 0.2.2 | §6.2 헤더의 보조 2종을 3종으로 수정.
 | 2026-05-22 | 0.2.3 | **§11.6 Repository 인터페이스 정합화** (9단계-A compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>**TurnsRepository에 `copy_across_db` 시그니처 추가**:<br>- 크로스-DB 복사 (부모 SQLite → 새 SQLite, 분기용)<br>- target_session.commit()은 호출자 책임<br>- 기존 `copy_until`은 동일 DB 내 복사로 주석 명확화<br>**MemoryRepository 전체 시그니처 신규 추가**:<br>- 기존 미명세 영역. 실구현(`backend/vnrps/db/repositories/memory_repo.py`) 정합화<br>- public 메서드 7종: `list_entries`, `get_detail`, `edit`, `add`, `delete_entries`, `copy_all`, `copy_across_db`<br>- `copy_across_db`는 short_term / long_term / relations / goals 4계층 전체 크로스-DB 복사<br>**배경**: 9단계-A Branch 엔드포인트 구현 중 backend-agent가 `_session` 직접 접근으로 우회 → CLAUDE.md Forbidden 5 경계 위반 가능성 → db-agent에게 `copy_across_db` 인터페이스 추가 디스패치 → backend-agent 리팩토링 → 본 SoT 정합화 패치<br>**비기능 패치**: 본문 결정·구조 변경 없음. Repository 시그니처 정합화만
+| 2026-05-22 | 0.2.4 | **ARCHITECTURE v0.2.10 Gemma 트리거 명세화 동기 반영**:<br>**§5.8.2 `scope` enum 갱신**:<br>- 구 `"single_turn"` 폐기 → `"scene"` 통일 (씬 종료 시 자동 복귀, ARCHITECTURE §3.4.1 정의 정합)<br>- 5턴 임계 또는 `[TIME_ADVANCE: day]` 중 먼저 발생 시점에 원래 provider 복귀<br>**§6.3.7 `memory_updated` trigger enum 재정의**:<br>- 구 `"scene_end_meta_tag"` 폐기 → `"turn_window_threshold"` (5턴 임계) / `"time_advance_day"` (\[TIME_ADVANCE: day\] 감지)로 분기<br>- 구 `"periodic"` 폐기 (5턴 임계가 의미 포괄)<br>- 9-A 추가 `"turn_edit"` / `"turn_delete"` 유지<br>- `§11.3 MemoryUpdatedPayload` Literal 동기 갱신<br>**§7.5 Ollama 호출 시점 명세화**:<br>- "씬 종료 메타 태그" 표현 폐기 → 트리거 2종(5턴 임계 OR `[TIME_ADVANCE: day]`) 분기 명시<br>- 비동기 호출, 사용자 체감 0 유지<br>**§11.5 ORM 모델 `summary` JSON 필드 구조 명시**:<br>- `Text` 컬럼 내부에 `slot_type: "turn_window" \| "daily_summary"` 등 JSON 구조 박음<br>- 스키마 변경 0건 (Forbidden 5 회피)<br>**§11.4 DebugConfig 명시 정의**:<br>- 기존 "(동일 패턴)" 주석으로 처리되던 부분에 4 필드 명시: `enabled`, `log_prompts`, `log_token_usage`, `expose_max_tokens` (UI_SPEC §6.10 SettingsPanel + §6.11 DebugConsole 정합)<br>**참조 ARCHITECTURE 버전**: v0.2.3 → v0.2.10<br>**비기능 패치**: 본문 결정 추가(트리거·scope·메타태그 결박은 ARCHITECTURE에서, 본 문서는 API 표면 정합). 백엔드/프론트엔드 코드 정합은 다음 단계에서 후속 작업 필요(`schemas/sse.py`, `useSceneStream.ts`의 trigger Literal 동기) |
