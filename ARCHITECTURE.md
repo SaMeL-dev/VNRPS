@@ -770,7 +770,7 @@ tts:
 image:
   enabled: true                 # 매 턴 생성 환경에서 전체 토글
   endpoint: "http://127.0.0.1:8188"
-  workflow_path: "workflows/sdxl_anime.json"
+  workflow_path: "backend/vnrps/image/workflows/sdxl_anime.json"  # v0.2.14 정정
   generation_strategy: "every_turn"  # v0.2.2: "scene_change_only" → "every_turn"
   queue_max: 3
   prompt_node_id: "6"           # 워크플로우의 positive prompt 노드 ID
@@ -1246,11 +1246,10 @@ VNRPS/
 │       └── text_segmentation_method.py
 ├── config.yaml
 ├── .env.example
-├── .gitignore                 # PERSONA.md, docs/, stories/, *.db, .env 등 차단
+├── .gitignore                 # PERSONA.md, docs/handoff/, docs/references/, stories/, .claude/, CLAUDE.md, *.db, .env, config.yaml 등 차단 (CLAUDE.md §9.5)
 │
 ├── backend/
 │   ├── pyproject.toml
-│   ├── alembic.ini             # v0.2.3 신규: SQLite 스키마 마이그레이션 (옵션)
 │   ├── vnrps/
 │   │   ├── main.py
 │   │   ├── api/                   # v0.2.8 신규: FastAPI 라우터 분할 (실구현 정합화)
@@ -1277,7 +1276,9 @@ VNRPS/
 │   │   ├── tts/
 │   │   │   └── dispatcher.py
 │   │   ├── image/
-│   │   │   └── comfyui_adapter.py
+│   │   │   ├── comfyui_adapter.py
+│   │   │   └── workflows/              # v0.2.14 정정: 루트 workflows/ → image/workflows/ 이동
+│   │   │       └── sdxl_anime.json
 │   │   ├── story/
 │   │   │   └── loader.py
 │   │   ├── sse/
@@ -1374,9 +1375,6 @@ VNRPS/
 │       └── assets/
 │           ├── backgrounds/
 │           └── cutins/
-│
-└── workflows/
-    └── sdxl_anime.json
 ```
 
 **주요 변경점 (v0.2.2 → v0.2.3)**

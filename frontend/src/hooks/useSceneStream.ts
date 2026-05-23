@@ -60,6 +60,7 @@ export interface RefusalDetectedPayload {
   detected_pattern: string;
   raw_excerpt: string;
   user_action_required: boolean;
+  candidate_id: number | null;
 }
 
 export interface SuggestionsPayload {

@@ -31,8 +31,9 @@ CLAUDE.md
 stories/
 PERSONA.md
 
-# 개인 컨텍스트
-docs/
+# 개인 컨텍스트 + 외부 자산 사본
+docs/handoff/
+docs/references/
 
 # 런타임 데이터
 *.db
@@ -41,7 +42,8 @@ scene_cache/
 
 # 환경
 .env
-config.yaml  # API 키 들어가면
+# API 키 들어가면 차단
+config.yaml
 
 # Python·Node 표준
 __pycache__/

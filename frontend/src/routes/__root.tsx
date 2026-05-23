@@ -22,6 +22,7 @@
 
 import { createRootRoute, Outlet, useRouterState } from "@tanstack/react-router";
 import { useEffect } from "react";
+import { Toaster } from "sonner";
 import { SettingsProvider, useSettings } from "../contexts/SettingsContext";
 import { SidebarProvider, useSidebar } from "../contexts/SidebarContext";
 import SessionSidebar from "../components/SessionSidebar";
@@ -86,6 +87,15 @@ function RootComponent() {
         {/* 우측 컨텐츠 영역: SidebarProvider 내부에서 collapsed 상태 동기화 */}
         <ContentArea hideSiteHeader={hideSiteHeader} />
       </SidebarProvider>
+
+      {/* Sonner Toast 글로벌 마운트 (z-70, UI_SPEC §4.1 + §6.14 우측 하단 Sonner 기본) */}
+      <Toaster
+        position="bottom-right"
+        richColors
+        toastOptions={{
+          style: { fontFamily: "var(--font-sans)" },
+        }}
+      />
     </SettingsProvider>
   );
 }

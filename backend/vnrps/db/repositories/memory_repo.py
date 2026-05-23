@@ -278,25 +278,8 @@ class MemoryRepository:
         return matched
 
     # ── bulk helpers for branch copy ──
-
-    async def copy_all(
-        self, source_session_id: str, target_session_id: str, tier: str
-    ) -> int:
-        """동일 DB 내 복사. tier 한 계층만 처리."""
-        model = self._get_model(tier)
-        stmt = select(model).where(model.session_id == source_session_id)
-        result = await self._session.execute(stmt)
-        rows = result.scalars().all()
-
-        count = 0
-        for row in rows:
-            data = {c.name: getattr(row, c.name) for c in model.__table__.columns}
-            data["session_id"] = target_session_id
-            self._session.add(model(**data))
-            count += 1
-
-        await self._session.flush()
-        return count
+    # copy_all 제거 (v0.2.14): 9-A에서 copy_across_db로 4계층 일괄 책임 이관됨.
+    # API_SPEC §11.6 v0.2.14 정정 주석 참조.
 
     async def copy_across_db(
         self,
