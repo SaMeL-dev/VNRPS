@@ -63,10 +63,14 @@ export default function SiteHeader() {
           <button className="chip" disabled title="준비 중">
             랭킹
           </button>
-          {/* 내 작품 — MVP placeholder */}
-          <button className="chip" disabled title="준비 중">
+          {/* 내 작품 — SPEC S-17 진입점 (11단계-A) */}
+          <Link
+            to="/episodes"
+            className="chip"
+            activeProps={{ style: { background: "#000", color: "#fff" } }}
+          >
             내 작품
-          </button>
+          </Link>
         </nav>
 
         {/* 우: 액션 버튼 (UI_SPEC §6.1 MVP placeholder) */}

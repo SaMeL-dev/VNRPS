@@ -26,7 +26,6 @@ import { SettingsProvider, useSettings } from "../contexts/SettingsContext";
 import { SidebarProvider, useSidebar } from "../contexts/SidebarContext";
 import SessionSidebar from "../components/SessionSidebar";
 import SiteHeader from "../components/SiteHeader";
-import { mockSessions } from "../data/mockSessions";
 
 // ---- Root Route ----
 
@@ -81,7 +80,8 @@ function RootComponent() {
       <SettingsHydrator />
       <SidebarProvider>
         {/* 2-column 레이아웃: SessionSidebar(fixed, z-40) + 컨텐츠 영역 (UI_SPEC §4.1) */}
-        <SessionSidebar sessions={mockSessions} />
+        {/* API 결합 완료 (11단계-A): sessions prop 제거, 내부 GET /sessions fetch */}
+        <SessionSidebar />
 
         {/* 우측 컨텐츠 영역: SidebarProvider 내부에서 collapsed 상태 동기화 */}
         <ContentArea hideSiteHeader={hideSiteHeader} />

@@ -7,7 +7,8 @@ S-13 시나리오:
 4. ChromaDB 복사 (shutil.copytree)
 5. scene_cache 복사 (turn_id <= from_turn_id, _regen_ 제외)
 6. sessions 테이블 새 row INSERT (새 DB + 부모 DB 양쪽)
-7. branch_completed SSE + 새 세션 메타 반환
+7. sessions_index.json 동기화 (11-A 후속 — 옵션 B)
+8. branch_completed SSE + 새 세션 메타 반환
 
 실패 시:
 - branch_failed SSE
@@ -20,6 +21,7 @@ S-13 시나리오:
 
 from __future__ import annotations
 
+import logging
 import shutil
 import uuid
 from datetime import datetime, timezone
@@ -35,7 +37,10 @@ from vnrps.schemas.sse import (
     BranchStartedPayload,
     ErrorPayload,
 )
+from vnrps.session import index as session_index
 from vnrps.sse.emitter import SSEEmitter
+
+logger = logging.getLogger(__name__)
 
 
 class BranchManager:
@@ -291,7 +296,35 @@ class BranchManager:
                 )
             )
 
-            # ── 8. branch_completed ──
+            # ── 8. sessions_index.json 동기화 (11-A 후속 옵션 B) ──
+            # 새 세션 엔트리를 인덱스에 upsert. 분기 시점의 turn은 부모와 동일하므로
+            # current_day는 from_turn에서 추출. 동기화 실패는 best-effort 로깅.
+            try:
+                created_now = datetime.now(timezone.utc)
+                session_index.upsert_session(
+                    story_id,
+                    user_id,
+                    session_index.normalize_entry(
+                        session_id=new_session_id,
+                        title=new_session_title,
+                        thumbnail_path=None,
+                        turn_count=turns_count,
+                        current_day=from_turn.get("day", 1),
+                        last_played_at=created_now,
+                        created_at=created_now,
+                        parent_session_id=parent_session_id,
+                        branched_from_turn_id=from_turn_id,
+                    ),
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    "sessions_index upsert 실패 (branch): story=%s new_session=%s err=%s",
+                    story_id,
+                    new_session_id,
+                    e,
+                )
+
+            # ── 9. branch_completed ──
             completed_at = datetime.now(timezone.utc)
 
             await emitter.emit_branch_completed(

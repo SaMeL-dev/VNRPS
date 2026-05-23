@@ -7,6 +7,11 @@
  *   - center-edge 토글 버튼만 fixed 포지셔닝으로 잔존 (화면 공간 100% 회수)
  *   - collapsed 상태는 SidebarContext로 글로벌 공유 → __root.tsx 패딩 동기화
  *
+ * 11단계-A API 결합:
+ *   - mockSessions.ts → GET /sessions 실제 API 결합
+ *   - sessions prop 제거, 내부에서 직접 fetch
+ *   - + 새 세션 버튼 → POST /sessions + /play 이동
+ *
  * 구조 (위에서 아래로):
  *   [+ 새 세션] pill-primary
  *   [최근 세션] 헤더 (접힘 시 hidden)
@@ -18,15 +23,52 @@
  * 모바일(<768px): hidden md:flex
  */
 
-import { Link } from "@tanstack/react-router";
+import { useEffect, useState, useCallback } from "react";
+import { Link, useRouter } from "@tanstack/react-router";
 import { PanelLeftOpen, PanelLeftClose, Plus, Compass } from "lucide-react";
 import { useSidebar } from "../contexts/SidebarContext";
+import { useSettings } from "../contexts/SettingsContext";
 import type { SessionItem } from "../data/mockSessions";
 
-// ---- Props ----
+// ---- SessionItem 변환 헬퍼 (API 응답 → SessionItem) ----
+
+interface ApiSession {
+  session_id: string;
+  story_id: string;
+  title: string;
+  thumbnail_url: string;
+  last_played_at: string;
+  turn_count: number;
+}
+
+function relativeTime(isoStr: string | null): string {
+  if (!isoStr) return "";
+  const diff = Date.now() - new Date(isoStr).getTime();
+  const mins = Math.floor(diff / 60000);
+  if (mins < 1) return "방금 전";
+  if (mins < 60) return `${mins}분 전`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}시간 전`;
+  const days = Math.floor(hours / 24);
+  return `${days}일 전`;
+}
+
+function apiSessionToItem(api: ApiSession): SessionItem {
+  return {
+    id: api.session_id,
+    storyId: api.story_id,
+    title: api.title,
+    subtitle: `턴 ${api.turn_count}`,
+    cover: api.thumbnail_url || undefined,
+    updatedAt: relativeTime(api.last_played_at),
+  };
+}
+
+// ---- Props (UI_SPEC §6.2 SessionSidebarProps — sessions prop은 optional fallback) ----
 
 export interface SessionSidebarProps {
-  sessions: SessionItem[];
+  /** 더 이상 필수 아님. API 결합 후 내부 fetch. 하위 호환용 optional 유지 */
+  sessions?: SessionItem[];
   defaultCollapsed?: boolean;
   storageKey?: string;          // 기본 "vnrps.sidebar.collapsed" (SidebarContext 내부 관리)
   onNewSession?: () => void;
@@ -34,19 +76,82 @@ export interface SessionSidebarProps {
 
 // ---- 컴포넌트 ----
 
-export default function SessionSidebar({
-  sessions,
-  onNewSession,
-}: SessionSidebarProps) {
+export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
   // collapsed 상태: SidebarContext에서 글로벌 공유 (A안)
   const { collapsed, toggle } = useSidebar();
+  const { settings, setSession } = useSettings();
+  const router = useRouter();
+
+  // 세션 목록 상태 (API 결합)
+  const [sessions, setSessions] = useState<SessionItem[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // ---- GET /sessions ----
+  const fetchSessions = useCallback(() => {
+    setLoading(true);
+    fetch("/sessions?sort=last_played", {
+      headers: { "X-User-Id": settings.userId },
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`GET /sessions 실패: ${res.status}`);
+        return res.json() as Promise<{ total: number; sessions: ApiSession[] }>;
+      })
+      .then((data) => {
+        setSessions(data.sessions.map(apiSessionToItem));
+      })
+      .catch((err) => {
+        console.warn("[SessionSidebar] GET /sessions 실패:", err);
+        // 에러 시 빈 목록 유지 (빈 상태 메시지 표시)
+        setSessions([]);
+      })
+      .finally(() => setLoading(false));
+  }, [settings.userId]);
+
+  useEffect(() => {
+    fetchSessions();
+  }, [fetchSessions]);
+
+  // ---- + 새 세션 클릭 (SPEC S-18, API_SPEC §5.19) ----
+  const handleNewSession = useCallback(async () => {
+    if (onNewSession) {
+      onNewSession();
+      return;
+    }
+
+    try {
+      const res = await fetch("/sessions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-User-Id": settings.userId,
+        },
+        body: JSON.stringify({ story_id: settings.storyId }),
+      });
+
+      if (!res.ok) {
+        console.error("[SessionSidebar] POST /sessions 실패:", res.status);
+        return;
+      }
+
+      const data = await res.json() as { session_id: string; story_id: string };
+
+      // 세션 전환 후 /play 이동
+      setSession(data.story_id, data.session_id, settings.userId);
+      fetchSessions(); // 목록 갱신
+      await router.navigate({ to: "/play/$id", params: { id: data.story_id } });
+    } catch (err) {
+      console.error("[SessionSidebar] POST /sessions 네트워크 오류:", err);
+    }
+  }, [onNewSession, settings.userId, settings.storyId, setSession, fetchSessions, router]);
+
+  // ---- 세션 아이템 클릭 → 세션 전환 ----
+  const handleSessionClick = (s: SessionItem) => {
+    setSession(s.storyId, s.id, settings.userId);
+  };
 
   // ---- 접힘 시 A안: 토글 버튼 fixed floating ----
-  // 사이드바 본체가 hidden 이므로 absolute로는 렌더 불가 → fixed로 전환
-  // 위치: 화면 왼쪽 가장자리 세로 중앙 (top-1/2, left-0 이동)
   if (collapsed) {
     return (
-      // 접힘 A안: 사이드바 본체 완전 hidden, 토글만 fixed floating
       <button
         onClick={toggle}
         className="fixed top-1/2 left-0 -translate-y-1/2 z-50 hidden md:flex
@@ -64,7 +169,6 @@ export default function SessionSidebar({
 
   // ---- 펼침 상태: 기존 사이드바 전체 렌더 ----
   return (
-    // 컨테이너: fixed left-0 top-0 z-40 h-screen p-3 hidden md:flex flex-col (UI_SPEC §6.2)
     <div
       className="fixed left-0 top-0 z-40 h-screen p-3 hidden md:flex flex-col"
       style={{
@@ -81,7 +185,7 @@ export default function SessionSidebar({
         {/* ---- [+ 새 세션] 버튼 ---- */}
         <div className="p-3 shrink-0">
           <button
-            onClick={onNewSession}
+            onClick={() => void handleNewSession()}
             className="pill-primary w-full flex items-center justify-center gap-2"
             style={{ fontFamily: "var(--font-sans)" }}
           >
@@ -100,8 +204,15 @@ export default function SessionSidebar({
 
         {/* ---- 세션 목록 ---- */}
         <nav className="flex-1 overflow-y-auto px-2 space-y-1">
-          {sessions.length === 0 ? (
-            // Empty state (UI_SPEC §6.2)
+          {loading ? (
+            <p
+              className="px-2 py-4 text-[13px] text-center"
+              style={{ color: "var(--color-ash)" }}
+            >
+              불러오는 중...
+            </p>
+          ) : sessions.length === 0 ? (
+            /* Empty state (UI_SPEC §6.2 §8.4) */
             <p
               className="px-2 py-4 text-[13px] text-center leading-relaxed"
               style={{ color: "var(--color-ash)" }}
@@ -115,6 +226,7 @@ export default function SessionSidebar({
                 key={s.id}
                 to="/play/$id"
                 params={{ id: s.storyId }}
+                onClick={() => handleSessionClick(s)}
                 className="flex items-center gap-3 px-3 py-2.5 rounded-[14px]
                            hover:bg-white/70 transition-colors group"
                 activeProps={{ className: "bg-white/70" }}
@@ -183,9 +295,7 @@ export default function SessionSidebar({
         </div>
 
         {/* ---- Center-edge collapse toggle (사멜 변형, UI_SPEC §6.2) ----
-            펼침 시: absolute top-1/2 -right-3 -translate-y-1/2 z-10 (frost-card 기준)
-            위치: absolute top-1/2 -right-3 -translate-y-1/2 z-10
-            모양: h-8 w-8 rounded-full bg-white shadow-md border border-black/5 */}
+            펼침 시: absolute top-1/2 -right-3 -translate-y-1/2 z-10 (frost-card 기준) */}
         <button
           onClick={toggle}
           className="absolute top-1/2 -right-3 -translate-y-1/2 z-10
