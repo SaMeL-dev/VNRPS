@@ -1,16 +1,76 @@
 """Claude LLM Adapter — API_SPEC §7.1.
 
 anthropic SDK AsyncAnthropic를 사용한 Claude Opus 스트리밍 호출.
-스트리밍 완료 후 last_usage에 실제 토큰 수를 기록.
+스트리밍 완료 후 last_usage에 실제 토큰 수 + 캐시 적중 통계를 기록.
+
+11단계-B (v0.2.12) — 프롬프트 캐싱 (Anthropic ephemeral 1h):
+- system 파라미터를 content block 배열로 전달 가능.
+- 정적 prefix 마지막 블록에 `cache_control: {"type": "ephemeral", "ttl": "1h"}` 부착.
+- 비용 multiplier: cache write 2.00× (첫 턴 1회), cache read 0.10× (이후).
+- Opus 4.7 최소 캐시 블록 크기 = 4096 tokens.
+  4096 미만이면 cache_control 마커 부착해도 silently ignored됨 (코드는 그대로 부착 OK).
+
+v0.2.13 — Output Order를 정적 prefix → 동적 suffix로 이동:
+- image/suggestions 토글 변화 시 캐시 무효화 회피.
+- 응답 직전 노출하여 LLM "방금 본 지시" 효과 + UX 자유 보장.
+- 정적 prefix는 [1] Persona 통합 블록만 (PERSONA.md 전문 + 메타 태그 가이드).
+
+캐시 무효화 케이스 (v0.2.13 갱신):
+1. PERSONA.md 본문 수정 (특히 v0.2.10 메타 태그 출력 규칙 절)
+2. 시스템 프롬프트 정적 prefix 구성 변경 ([1] Persona 블록 본문 변경)
+3. 1시간 이상 자리 비움 (TTL "1h" 만료)
+   ※ image/suggestions 토글 변화는 v0.2.13에서 Output Order 동적 이동으로 해소 (캐시 무효화 X)
 """
 
 from __future__ import annotations
 
+import logging
 import os
-from typing import AsyncIterator
+from copy import deepcopy
+from typing import Any, AsyncIterator
 
 import httpx
 from anthropic import AsyncAnthropic
+
+logger = logging.getLogger(__name__)
+
+# Opus 4.7 최소 캐시 블록 크기 (Anthropic 공식 문서).
+# Sonnet 4.6은 1024 tokens, Opus 4.7은 4096 tokens.
+OPUS_MIN_CACHE_TOKENS = 4096
+
+# 정적 prefix 마지막 블록에 부착할 cache_control 마커.
+EPHEMERAL_1H = {"type": "ephemeral", "ttl": "1h"}
+
+
+def attach_cache_control_to_last(
+    static_blocks: list[dict],
+    cache_control: dict | None = None,
+) -> list[dict]:
+    """정적 prefix 블록 리스트의 **마지막** 블록에 cache_control 마커를 부착.
+
+    Args:
+        static_blocks: 정적 prefix content block 배열 (각 원소는 `{"type":"text","text":...}`).
+        cache_control: 마커. 기본 ephemeral 1h.
+
+    Returns:
+        deepcopy된 새 리스트. 원본 변경 없음.
+    """
+    if not static_blocks:
+        return []
+    out = deepcopy(static_blocks)
+    out[-1]["cache_control"] = cache_control or EPHEMERAL_1H
+    return out
+
+
+def estimate_block_tokens(text: str) -> int:
+    """휴리스틱 토큰 추정. 한국어/영어 혼합 기준 1 토큰 ≈ 2.5자.
+
+    anthropic SDK의 `count_tokens()`은 별도 API 호출이 필요하므로 사전 측정용
+    경고 로깅에는 본 휴리스틱만 사용 (정확도 ±20% 수준이면 4096 임계 판정에 충분).
+    """
+    if not text:
+        return 0
+    return max(1, int(len(text) / 2.5))
 
 
 class ClaudeAdapter:
@@ -22,6 +82,7 @@ class ClaudeAdapter:
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         self._model = model
         self._client: AsyncAnthropic | None = None
+        # last_usage 키: input_tokens / output_tokens / cache_read_tokens / cache_creation_tokens
         self.last_usage: dict | None = None
 
     def _get_client(self) -> AsyncAnthropic:
@@ -31,33 +92,111 @@ class ClaudeAdapter:
 
     async def stream_response(
         self,
-        system_prompt: str,
+        system_prompt: str | list[dict],
         messages: list[dict],
         temperature: float = 1.0,
         max_tokens: int = 4096,
     ) -> AsyncIterator[str]:
         """Claude Messages API 스트리밍 호출. 텍스트 청크를 yield.
 
-        스트리밍 정상 완료 시 self.last_usage에
-        {"input_tokens": int, "output_tokens": int} 기록.
+        Args:
+            system_prompt:
+                - `str`: 기존 인터페이스 (단일 문자열, 캐싱 미적용)
+                - `list[dict]`: content block 배열 (캐싱 적용 가능, §11단계-B)
+                  각 원소 형태: `{"type": "text", "text": "...", "cache_control": {...}?}`
+            messages: working_context + 신규 입력 (§8.2)
+            temperature: §11.1 LLM config
+            max_tokens: §11.1 LLM config
+
+        last_usage 갱신 (스트리밍 정상 완료 시):
+            {
+              "input_tokens": int,
+              "output_tokens": int,
+              "cache_read_tokens": int,        # 캐시 적중분
+              "cache_creation_tokens": int,    # 캐시 쓰기분
+            }
         소비자가 break로 중단한 경우(거부 감지 등) last_usage는 갱신되지 않음.
         """
         self.last_usage = None
         client = self._get_client()
+
+        # content block 배열 모드 사전 점검 (4096 미만 경고)
+        if isinstance(system_prompt, list):
+            self._warn_if_cache_underflow(system_prompt)
+
         async with client.messages.stream(
             model=self._model,
             max_tokens=max_tokens,
             temperature=temperature,
-            system=system_prompt,
+            system=system_prompt,  # str 또는 list[dict] 모두 anthropic SDK가 수용
             messages=messages,
         ) as stream:
             async for text in stream.text_stream:
                 yield text
             final = stream.get_final_message()
+            usage = final.usage
             self.last_usage = {
-                "input_tokens": final.usage.input_tokens,
-                "output_tokens": final.usage.output_tokens,
+                "input_tokens": getattr(usage, "input_tokens", 0) or 0,
+                "output_tokens": getattr(usage, "output_tokens", 0) or 0,
+                "cache_read_tokens": getattr(usage, "cache_read_input_tokens", 0) or 0,
+                "cache_creation_tokens": getattr(usage, "cache_creation_input_tokens", 0) or 0,
             }
+            self._log_cache_stats(self.last_usage)
+
+    @staticmethod
+    def _warn_if_cache_underflow(system_blocks: list[dict]) -> None:
+        """정적 prefix 합산 토큰이 OPUS_MIN_CACHE_TOKENS 미만이면 경고 출력.
+
+        cache_control 마커 부착된 블록까지의 누적 토큰을 계산.
+        마커가 부착된 블록이 없으면 캐싱 의도 없음 → 점검 skip.
+        """
+        cached_until_idx: int | None = None
+        for i, block in enumerate(system_blocks):
+            if isinstance(block, dict) and block.get("cache_control"):
+                cached_until_idx = i
+        if cached_until_idx is None:
+            return
+
+        total_chars = 0
+        for block in system_blocks[: cached_until_idx + 1]:
+            if isinstance(block, dict) and block.get("type") == "text":
+                total_chars += len(block.get("text", ""))
+        est_tokens = estimate_block_tokens("x" * total_chars)
+        if est_tokens < OPUS_MIN_CACHE_TOKENS:
+            logger.warning(
+                "캐시 미적용 가능성 (정적 prefix 토큰 부족: ~%d tokens < %d). "
+                "cache_control 마커는 silently ignored됨.",
+                est_tokens,
+                OPUS_MIN_CACHE_TOKENS,
+            )
+
+    @staticmethod
+    def _log_cache_stats(usage: dict[str, Any]) -> None:
+        """캐시 적중 통계 로깅 (debug 가시성).
+
+        예: "캐시 적중: 4523 tokens / 신규 처리: 1240 tokens / 절감률: 78.5%"
+        """
+        cache_read = usage.get("cache_read_tokens", 0)
+        cache_creation = usage.get("cache_creation_tokens", 0)
+        input_tokens = usage.get("input_tokens", 0)
+        # 캐시 미적용 호출(첫 호출 또는 prefix < 4096)이면 cache_read=0
+        if cache_read == 0 and cache_creation == 0:
+            logger.debug(
+                "캐시 없음 / 입력 %d tokens / 출력 %d tokens",
+                input_tokens,
+                usage.get("output_tokens", 0),
+            )
+            return
+        # cache_read가 있으면 적중. cache_creation은 첫 쓰기 또는 TTL 만료 후 재쓰기 시점.
+        total = cache_read + input_tokens + cache_creation
+        ratio = (cache_read / total * 100.0) if total > 0 else 0.0
+        logger.info(
+            "캐시 적중: %d tokens / 신규 처리: %d tokens / 캐시 쓰기: %d / 절감률: %.1f%%",
+            cache_read,
+            input_tokens,
+            cache_creation,
+            ratio,
+        )
 
     async def health_check(self) -> dict:
         """GET /v1/models — API 키 유효성 확인."""

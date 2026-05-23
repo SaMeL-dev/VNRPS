@@ -162,7 +162,7 @@ class LLMAdapter:
 
     async def stream_response(
         self,
-        system_prompt: str,
+        system_prompt: str | list[dict],
         messages: list[dict],
         provider: str = "claude",
         temperature: float = 1.0,
@@ -170,12 +170,32 @@ class LLMAdapter:
     ) -> AsyncIterator[str]:
         """LLM 스트리밍 호출. provider에 따라 적절한 어댑터에 위임.
 
+        Args:
+            system_prompt:
+                - `str`: 양 provider 호환 (기존 인터페이스).
+                - `list[dict]`: Claude content block 배열 (11단계-B 캐싱용).
+                  Gemini는 list 수용 시 각 블록의 text 필드만 추출해 단일 문자열로 합침
+                  (Gemini는 명시적 캐시 API 미지원).
+            provider: "claude" | "gemini"
+            temperature/max_tokens: §11.1 LLM config
+
         스트리밍 정상 완료 후 self.last_usage에 활성 어댑터의 usage 포워딩.
+        Claude의 경우 cache_read_tokens / cache_creation_tokens 키도 포함됨.
+
+        v0.2.10 scope_state·maybe_auto_revert와 충돌 없음:
+        last_usage는 dict 객체로, 키 추가는 기존 스코프 로직에 영향 0
+        (스코프 로직은 _scope_state만 사용).
         """
         self.last_usage = None
         if provider == "gemini":
+            # Gemini는 content block 배열 미지원. list로 받았으면 text만 합쳐 문자열로 변환.
+            gemini_system = (
+                self._blocks_to_string(system_prompt)
+                if isinstance(system_prompt, list)
+                else system_prompt
+            )
             async for chunk in self._gemini.stream_response(
-                system_prompt=system_prompt,
+                system_prompt=gemini_system,
                 messages=messages,
                 temperature=temperature,
             ):
@@ -190,6 +210,18 @@ class LLMAdapter:
             ):
                 yield chunk
             self.last_usage = self._claude.last_usage
+
+    @staticmethod
+    def _blocks_to_string(blocks: list[dict]) -> str:
+        """content block 배열 → 단일 문자열 (Gemini 호환용).
+
+        cache_control 마커는 무시. 각 텍스트 블록만 \\n\\n으로 연결.
+        """
+        parts: list[str] = []
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "\n\n".join(parts)
 
     async def health_check(self, provider: str = "claude") -> dict:
         if provider == "gemini":
