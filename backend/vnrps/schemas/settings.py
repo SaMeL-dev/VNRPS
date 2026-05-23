@@ -80,7 +80,16 @@ class UserConfig(BaseModel):
 
 
 class DebugConfig(BaseModel):
-    enabled: bool = False
+    """디버그 설정 — API_SPEC §11.4 (v0.2.4 명시화).
+
+    UI_SPEC §6.10 SettingsPanel + §6.11 DebugConsole 정합.
+    `enabled`는 하위 토글의 마스터 스위치. 하위 3종은 enabled=True 종속.
+    """
+
+    enabled: bool = False             # 디버그 콘솔 활성. 하위 토글의 마스터 스위치
+    log_prompts: bool = False         # DebugConsole Prompts 탭 활성 (시스템 프롬프트 노출). enabled=true 종속
+    log_token_usage: bool = False     # token_usage SSE 송출. enabled=true 종속
+    expose_max_tokens: bool = False   # 시스템 프롬프트 토큰 카운트를 UI에 노출
 
 
 class StoryConfig(BaseModel):

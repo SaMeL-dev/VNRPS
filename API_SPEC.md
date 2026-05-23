@@ -751,7 +751,8 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
   "debug": {
     "enabled": false,
     "log_prompts": true,
-    "log_token_usage": true
+    "log_token_usage": true,
+    "expose_max_tokens": false
   },
   "story": {
     "active": "lana_default",

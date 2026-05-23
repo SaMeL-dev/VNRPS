@@ -1256,7 +1256,10 @@ VNRPS/
 │   │   │   ├── deps.py            # 의존성 주입 (RequestContext, get_services)
 │   │   │   ├── scene.py           # /scene/* 엔드포인트 (turn / state / regenerate / branch)
 │   │   │   ├── turn.py            # /turn/edit, /turn/delete (v0.2.8 신규 라우터)
-│   │   │   └── memory.py          # /memory/* 엔드포인트
+│   │   │   ├── memory.py          # /memory/* 엔드포인트
+│   │   │   ├── settings.py        # v0.2.10 신규: GET /settings, PATCH /settings
+│   │   │   ├── llm.py             # v0.2.10 신규: POST /llm/switch
+│   │   │   └── session.py         # v0.2.10 신규: DELETE /sessions/{session_id}
 │   │   ├── orchestrator.py
 │   │   ├── parser/
 │   │   │   └── meta_tags.py     # 메타 태그 파싱

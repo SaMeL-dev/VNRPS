@@ -1,6 +1,11 @@
 /**
  * SettingsContext.tsx
- * 전역 설정 상태 관리 (UI_SPEC §6.10, API_SPEC §5.x /settings)
+ * 전역 설정 상태 관리 (UI_SPEC §6.10, API_SPEC §5.10)
+ *
+ * - GET /settings 로 초기 hydration (App 루트에서 호출)
+ * - PATCH /settings 로 변경 전송 (debounce 500ms + optimistic update)
+ * - useSettings() 훅으로 값 구독
+ * - SettingsPanel만이 patch 권한 보유 (UI_SPEC §6.10)
  */
 
 import {
@@ -8,6 +13,7 @@ import {
   useContext,
   useState,
   useCallback,
+  useRef,
   type ReactNode,
 } from "react";
 
@@ -40,11 +46,54 @@ export interface AppSettings {
   userId: string;
 }
 
+/**
+ * API_SPEC §5.10.1 GET /settings 응답 구조 (필요 필드만)
+ * 중첩 구조를 AppSettings로 매핑할 때 참조
+ */
+interface ApiSettingsResponse {
+  llm: {
+    active_provider: "claude" | "gemini";
+  };
+  tts: {
+    voice_mode: "full" | "dialogue_only";
+  };
+  image: {
+    enabled: boolean;
+  };
+  suggestions: {
+    enabled: boolean;
+    click_auto_send: boolean;
+  };
+  debug: {
+    enabled: boolean;
+    log_prompts: boolean;
+    log_token_usage: boolean;
+    expose_max_tokens: boolean;
+  };
+}
+
+/**
+ * PATCH /settings 요청 페이로드 (API_SPEC §5.10.2)
+ * 부분 갱신, 중첩 객체 머지 형태
+ */
+interface ApiSettingsPatch {
+  tts?: { voice_mode?: string };
+  image?: { enabled?: boolean };
+  suggestions?: { enabled?: boolean; click_auto_send?: boolean };
+  debug?: { enabled?: boolean; log_prompts?: boolean; log_token_usage?: boolean; expose_max_tokens?: boolean };
+}
+
 export interface SettingsContextValue {
   settings: AppSettings;
+  /** 낙관적 갱신 + PATCH /settings debounce 500ms (UI_SPEC §6.10) */
+  patch: (delta: Partial<AppSettings>) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => void;
-  // 세션 식별자 업데이트 (Play 화면 진입 시 호출)
+  /** 세션 식별자 업데이트 (Play 화면 진입 시 호출) */
   setSession: (storyId: string, sessionId: string, userId?: string) => void;
+  /** GET /settings 로 초기 hydration */
+  hydrate: () => Promise<void>;
+  /** hydration 완료 여부 */
+  hydrated: boolean;
 }
 
 // ---- 기본값 ----
@@ -68,19 +117,139 @@ const DEFAULT_SETTINGS: AppSettings = {
   userId: "local",
 };
 
+// ---- API 응답 → AppSettings 매핑 ----
+
+function mapApiToSettings(api: ApiSettingsResponse): Partial<AppSettings> {
+  return {
+    activeProvider: api.llm.active_provider,
+    voiceMode: api.tts.voice_mode,
+    imageEnabled: api.image.enabled,
+    suggestions: {
+      enabled: api.suggestions.enabled,
+      clickAutoSend: api.suggestions.click_auto_send,
+    },
+    debug: {
+      enabled: api.debug.enabled,
+      logPrompts: api.debug.log_prompts,
+      logTokenUsage: api.debug.log_token_usage,
+      exposeMaxTokens: api.debug.expose_max_tokens,
+    },
+  };
+}
+
+// ---- AppSettings → PATCH 페이로드 매핑 ----
+
+function mapSettingsToPatch(delta: Partial<AppSettings>): ApiSettingsPatch {
+  const patch: ApiSettingsPatch = {};
+  if (delta.voiceMode !== undefined) {
+    patch.tts = { voice_mode: delta.voiceMode };
+  }
+  if (delta.imageEnabled !== undefined) {
+    patch.image = { enabled: delta.imageEnabled };
+  }
+  if (delta.suggestions !== undefined) {
+    patch.suggestions = {
+      enabled: delta.suggestions.enabled,
+      click_auto_send: delta.suggestions.clickAutoSend,
+    };
+  }
+  if (delta.debug !== undefined) {
+    patch.debug = {
+      enabled: delta.debug.enabled,
+      log_prompts: delta.debug.logPrompts,
+      log_token_usage: delta.debug.logTokenUsage,
+      expose_max_tokens: delta.debug.exposeMaxTokens,
+    };
+  }
+  return patch;
+}
+
 // ---- Context ----
 
 export const SettingsContext = createContext<SettingsContextValue>({
   settings: DEFAULT_SETTINGS,
+  patch: async () => {},
   updateSettings: () => {},
   setSession: () => {},
+  hydrate: async () => {},
+  hydrated: false,
 });
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [hydrated, setHydrated] = useState(false);
 
-  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
+  // debounce 타이머 ref
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 누적된 patch delta (debounce 기간 동안 병합)
+  const pendingPatchRef = useRef<ApiSettingsPatch>({});
+
+  // ---- 낙관적 갱신 + debounce PATCH (UI_SPEC §6.10) ----
+  const patch = useCallback(async (delta: Partial<AppSettings>): Promise<void> => {
+    // 낙관적 갱신 (즉시 UI 반영)
+    setSettings((prev) => {
+      const next = { ...prev };
+      if (delta.voiceMode !== undefined) next.voiceMode = delta.voiceMode;
+      if (delta.imageEnabled !== undefined) next.imageEnabled = delta.imageEnabled;
+      if (delta.suggestions !== undefined) next.suggestions = { ...prev.suggestions, ...delta.suggestions };
+      if (delta.debug !== undefined) next.debug = { ...prev.debug, ...delta.debug };
+      if (delta.activeProvider !== undefined) next.activeProvider = delta.activeProvider;
+      return next;
+    });
+
+    // API 페이로드 병합 (debounce 기간 동안)
+    const apiPatch = mapSettingsToPatch(delta);
+    pendingPatchRef.current = {
+      ...pendingPatchRef.current,
+      ...apiPatch,
+      // 중첩 필드 병합
+      tts: { ...pendingPatchRef.current.tts, ...apiPatch.tts },
+      image: { ...pendingPatchRef.current.image, ...apiPatch.image },
+      suggestions: { ...pendingPatchRef.current.suggestions, ...apiPatch.suggestions },
+      debug: { ...pendingPatchRef.current.debug, ...apiPatch.debug },
+    };
+
+    // debounce 500ms
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+
+    await new Promise<void>((resolve) => {
+      debounceTimerRef.current = setTimeout(async () => {
+        const body = pendingPatchRef.current;
+        pendingPatchRef.current = {};
+
+        try {
+          const res = await fetch("/settings", {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          if (!res.ok) {
+            console.warn("[SettingsContext] PATCH /settings 실패:", res.status);
+          }
+        } catch (err) {
+          console.warn("[SettingsContext] PATCH /settings 네트워크 오류:", err);
+        }
+        resolve();
+      }, 500);
+    });
+  }, []);
+
+  // ---- 직접 갱신 (낙관적, API 호출 없음) — Play.tsx 등에서 사용 ----
+  const updateSettings = useCallback((delta: Partial<AppSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev };
+      if (delta.voiceMode !== undefined) next.voiceMode = delta.voiceMode;
+      if (delta.imageEnabled !== undefined) next.imageEnabled = delta.imageEnabled;
+      if (delta.suggestions !== undefined) next.suggestions = { ...prev.suggestions, ...delta.suggestions };
+      if (delta.debug !== undefined) next.debug = { ...prev.debug, ...delta.debug };
+      if (delta.activeProvider !== undefined) next.activeProvider = delta.activeProvider;
+      if (delta.storyId !== undefined) next.storyId = delta.storyId;
+      if (delta.sessionId !== undefined) next.sessionId = delta.sessionId;
+      if (delta.userId !== undefined) next.userId = delta.userId;
+      return next;
+    });
   }, []);
 
   const setSession = useCallback(
@@ -90,14 +259,41 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  // ---- GET /settings 초기 hydration (API_SPEC §5.10.1) ----
+  const hydrate = useCallback(async () => {
+    try {
+      const res = await fetch("/settings");
+      if (!res.ok) {
+        console.warn("[SettingsContext] GET /settings 실패:", res.status);
+        setHydrated(true);
+        return;
+      }
+      const data: ApiSettingsResponse = await res.json();
+      const mapped = mapApiToSettings(data);
+      setSettings((prev) => ({
+        ...prev,
+        ...mapped,
+        // suggestions는 중첩 병합
+        suggestions: mapped.suggestions ?? prev.suggestions,
+        debug: mapped.debug ?? prev.debug,
+      }));
+    } catch (err) {
+      console.warn("[SettingsContext] GET /settings 네트워크 오류:", err);
+    } finally {
+      setHydrated(true);
+    }
+  }, []);
+
   return (
-    <SettingsContext.Provider value={{ settings, updateSettings, setSession }}>
+    <SettingsContext.Provider
+      value={{ settings, patch, updateSettings, setSession, hydrate, hydrated }}
+    >
       {children}
     </SettingsContext.Provider>
   );
 }
 
-// 편의 훅
+// ---- 편의 훅 ----
 export function useSettings() {
   return useContext(SettingsContext);
 }

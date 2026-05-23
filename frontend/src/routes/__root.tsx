@@ -21,7 +21,8 @@
  */
 
 import { createRootRoute, Outlet, useRouterState } from "@tanstack/react-router";
-import { SettingsProvider } from "../contexts/SettingsContext";
+import { useEffect } from "react";
+import { SettingsProvider, useSettings } from "../contexts/SettingsContext";
 import { SidebarProvider, useSidebar } from "../contexts/SidebarContext";
 import SessionSidebar from "../components/SessionSidebar";
 import SiteHeader from "../components/SiteHeader";
@@ -60,6 +61,15 @@ function ContentArea({ hideSiteHeader }: { hideSiteHeader: boolean }) {
   );
 }
 
+// ---- Settings hydration — SettingsProvider 내부에서 호출 ----
+function SettingsHydrator() {
+  const { hydrate, hydrated } = useSettings();
+  useEffect(() => {
+    if (!hydrated) void hydrate();
+  }, [hydrate, hydrated]);
+  return null;
+}
+
 function RootComponent() {
   // 현재 라우트 pathname 추출 — Play 화면 SiteHeader hidden 판단용
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -67,6 +77,8 @@ function RootComponent() {
 
   return (
     <SettingsProvider>
+      {/* GET /settings 초기 hydration (API_SPEC §5.10.1) */}
+      <SettingsHydrator />
       <SidebarProvider>
         {/* 2-column 레이아웃: SessionSidebar(fixed, z-40) + 컨텐츠 영역 (UI_SPEC §4.1) */}
         <SessionSidebar sessions={mockSessions} />
