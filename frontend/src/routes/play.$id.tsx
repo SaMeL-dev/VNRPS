@@ -29,6 +29,10 @@ import {
   type ChangeEvent,
 } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import SettingsPanel from "../components/SettingsPanel";
+import LLMSwitcher, { RefusalDialog } from "../components/LLMSwitcher";
+import DebugConsole, { useDebugConsoleData } from "../components/DebugConsole";
+import type { ActiveProvider } from "../contexts/SettingsContext";
 
 export const Route = createFileRoute("/play/$id")({
   component: Play,
@@ -213,6 +217,24 @@ export default function Play() {
   // 헤더 메뉴 열림 여부
   const [headMenuOpen, setHeadMenuOpen] = useState(false);
 
+  // SettingsPanel 열림 여부
+  const [settingsPanelOpen, setSettingsPanelOpen] = useState(false);
+
+  // LLMSwitcher 다이얼로그 (헤드 메뉴 진입)
+  const [llmSwitcherOpen, setLlmSwitcherOpen] = useState(false);
+
+  // 거부 감지 케이스 다이얼로그 (turn_paused → refusal_max_retry)
+  const [refusalDialogOpen, setRefusalDialogOpen] = useState(false);
+  const [refusalRetryCount, setRefusalRetryCount] = useState(0);
+  // 거부 후 재시도용 마지막 입력 보존 ref
+  const lastInputRef = useRef<string>("");
+
+  // DebugConsole 열림 여부
+  const [debugConsoleOpen, setDebugConsoleOpen] = useState(false);
+
+  // DebugConsole 데이터 수집
+  const debugData = useDebugConsoleData();
+
   // 인라인 편집 상태
   const [editingTurnId, setEditingTurnId] = useState<number | null>(null);
   const [editingText, setEditingText] = useState("");
@@ -387,8 +409,15 @@ export default function Play() {
       } else {
         showToast("응답 재시도 중…");
       }
+      setRefusalRetryCount(payload.retry_count);
+      debugData.appendSseEvent("refusal_detected", payload);
+      debugData.appendError(
+        "refusal",
+        `거부 감지 (retry ${payload.retry_count})`,
+        payload.raw_excerpt
+      );
     },
-    [showToast]
+    [showToast, debugData]
   );
 
   const handleSuggestions = useCallback(
@@ -440,9 +469,18 @@ export default function Play() {
         )
       );
       streamingTurnIdRef.current = null;
-      showToast(`응답이 일시 중지되었습니다: ${payload.reason}`, 5000);
+
+      // refusal_max_retry → RefusalDialog 활성 (S-15)
+      if (payload.reason === "refusal_max_retry") {
+        setRefusalDialogOpen(true);
+        debugData.appendSseEvent("turn_paused", payload);
+        debugData.appendError("refusal", "LLM 응답 거부 최대 재시도 초과", payload.reason);
+      } else {
+        showToast(`응답이 일시 중지되었습니다: ${payload.reason}`, 5000);
+        debugData.appendSseEvent("turn_paused", payload);
+      }
     },
-    [showToast]
+    [showToast, debugData]
   );
 
   const handleError = useCallback(
@@ -553,9 +591,39 @@ export default function Play() {
     onBranchProgress: handleBranchProgress,
     onBranchCompleted: handleBranchCompleted,
     onBranchFailed: handleBranchFailed,
-    onMemoryUpdated: (p) => console.debug("[memory_updated]", p),
-    onTokenUsage: (p) => console.debug("[token_usage]", p),
+    onMemoryUpdated: (p) => {
+      console.debug("[memory_updated]", p);
+      debugData.appendSseEvent("memory_updated", p);
+      debugData.appendMemoryUpdated(p);
+    },
+    onTokenUsage: (p) => {
+      console.debug("[token_usage]", p);
+      const turnId = streamingTurnIdRef.current ?? 0;
+      debugData.appendTokenUsage(turnId, p);
+      debugData.appendSseEvent("token_usage", p);
+    },
   });
+
+  // ---- 단축키 (UI_SPEC §8.2) ----
+
+  useEffect(() => {
+    const handler = (e: globalThis.KeyboardEvent) => {
+      // Cmd/Ctrl + , → SettingsPanel 토글
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsPanelOpen((v) => !v);
+      }
+      // Cmd/Ctrl + Shift + D → DebugConsole 토글 (debug.enabled 활성 시만)
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "D") {
+        if (settings.debug.enabled) {
+          e.preventDefault();
+          setDebugConsoleOpen((v) => !v);
+        }
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [settings.debug.enabled]);
 
   // ---- 진입 시 GET /scene/state (S-09 regen_state 복원 포함) ----
 
@@ -649,6 +717,8 @@ export default function Play() {
   const sendTurn = useCallback(
     (text: string) => {
       if (!text.trim() || isInputDisabled) return;
+      // 거부 감지 재시도를 위해 최근 입력 보존 (S-15)
+      lastInputRef.current = text;
 
       // Regen 후보가 있으면 활성 후보 자동 선택 (UI_SPEC §6.8 휘발성 정책)
       if (regen.regenState.candidates.length > 0 && regen.activeCandidate) {
@@ -976,26 +1046,50 @@ export default function Play() {
                   className="absolute right-0 top-full mt-1 z-50 frost-card rounded-[16px]
                              min-w-[180px] py-1 shadow-md"
                 >
-                  {[
-                    "LLM 전환",
-                    "메모리 편집",
-                    "설정",
-                    ...(settings.debug.enabled ? ["디버그 콘솔"] : []),
-                    "에피소드 목록",
-                    "이 세션 삭제",
-                  ].map((label) => (
+                  {/* LLM 전환 */}
+                  <button
+                    className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-[#3e3e3e]"
+                    onClick={() => { setHeadMenuOpen(false); setLlmSwitcherOpen(true); }}
+                  >
+                    LLM 전환
+                  </button>
+                  {/* 메모리 편집 */}
+                  <button
+                    className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-[#3e3e3e]"
+                    onClick={() => { setHeadMenuOpen(false); showToast("메모리 편집 — 추후 구현 예정"); }}
+                  >
+                    메모리 편집
+                  </button>
+                  {/* 설정 */}
+                  <button
+                    className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-[#3e3e3e]"
+                    onClick={() => { setHeadMenuOpen(false); setSettingsPanelOpen(true); }}
+                  >
+                    설정
+                  </button>
+                  {/* 디버그 콘솔 (debug.enabled 시만) */}
+                  {settings.debug.enabled && (
                     <button
-                      key={label}
-                      className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5
-                                 transition-colors text-[#3e3e3e]"
-                      onClick={() => {
-                        setHeadMenuOpen(false);
-                        showToast(`${label} — 추후 구현 예정`);
-                      }}
+                      className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-[#3e3e3e]"
+                      onClick={() => { setHeadMenuOpen(false); setDebugConsoleOpen(true); }}
                     >
-                      {label}
+                      디버그 콘솔
                     </button>
-                  ))}
+                  )}
+                  {/* 에피소드 목록 */}
+                  <button
+                    className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-[#3e3e3e]"
+                    onClick={() => { setHeadMenuOpen(false); showToast("에피소드 목록 — 추후 구현 예정"); }}
+                  >
+                    에피소드 목록
+                  </button>
+                  {/* 이 세션 삭제 */}
+                  <button
+                    className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-red-500"
+                    onClick={() => { setHeadMenuOpen(false); setSettingsPanelOpen(true); }}
+                  >
+                    이 세션 삭제
+                  </button>
                 </div>
               )}
             </div>
@@ -1192,6 +1286,87 @@ export default function Play() {
         confirmLabel="닫기"
         onConfirm={() => setFatalErrorDialog((prev) => ({ ...prev, open: false }))}
       />
+
+      {/* ===== SettingsPanel (UI_SPEC §6.10) ===== */}
+      <SettingsPanel
+        isOpen={settingsPanelOpen}
+        onClose={() => setSettingsPanelOpen(false)}
+        onOpenDebugConsole={() => {
+          setSettingsPanelOpen(false);
+          setDebugConsoleOpen(true);
+        }}
+      />
+
+      {/* ===== LLMSwitcher — 헤드 메뉴 진입 (UI_SPEC §6.12) ===== */}
+      <LLMSwitcher
+        isOpen={llmSwitcherOpen}
+        onClose={() => setLlmSwitcherOpen(false)}
+        currentProvider={settings.activeProvider}
+        onSwitched={(newProvider: ActiveProvider) => {
+          updateSettings({ activeProvider: newProvider });
+          showToast(`LLM이 ${newProvider === "claude" ? "Claude Opus 4.7" : "Gemini 3.1 Pro"}로 전환됐습니다.`, 3000);
+        }}
+        sessionId={settings.sessionId}
+        storyId={storyId}
+        userId={settings.userId}
+      />
+
+      {/* ===== 거부 감지 케이스 다이얼로그 (S-15) ===== */}
+      <RefusalDialog
+        isOpen={refusalDialogOpen}
+        retryCount={refusalRetryCount}
+        onRetry={() => {
+          setRefusalDialogOpen(false);
+          // 동일 입력으로 Claude 재호출 (lastInputRef에 보존된 입력)
+          const retryInput = lastInputRef.current;
+          if (retryInput) sendTurn(retryInput);
+          else showToast("재시도할 입력이 없습니다. 직접 입력해주세요.", 3000);
+        }}
+        onSwitchToGemini={() => {
+          setRefusalDialogOpen(false);
+          // POST /llm/switch → scope: "scene" (S-15 흐름)
+          void fetch("/llm/switch", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-User-Id": settings.userId,
+              "X-Session-Id": settings.sessionId,
+              "X-Story-Id": storyId,
+            },
+            body: JSON.stringify({ target_provider: "gemini", scope: "scene" }),
+          }).then(async (res) => {
+            if (res.ok) {
+              updateSettings({ activeProvider: "gemini" });
+              showToast("Gemini 3.1 Pro로 전환됐습니다. 재시도합니다…", 3000);
+              // Gemini로 자동 재호출
+              const retryInput = lastInputRef.current;
+              if (retryInput) sendTurn(retryInput);
+            }
+          }).catch(() => {
+            showToast("LLM 전환 실패. 다시 시도해주세요.", 3000);
+          });
+        }}
+        onSkip={() => {
+          // 응답 건너뛰기: 이 턴 폐기, 다음 입력 대기
+          setRefusalDialogOpen(false);
+          setIsInputDisabled(false);
+          showToast("응답이 건너뛰어졌습니다. 다음 입력을 해주세요.", 3000);
+        }}
+      />
+
+      {/* ===== DebugConsole (UI_SPEC §6.11, S-16) ===== */}
+      {settings.debug.enabled && (
+        <DebugConsole
+          isOpen={debugConsoleOpen}
+          onClose={() => setDebugConsoleOpen(false)}
+          tokenUsageLog={debugData.debugState.tokenUsageLog}
+          sseEvents={debugData.debugState.sseEvents}
+          prompts={debugData.debugState.prompts}
+          responses={debugData.debugState.responses}
+          errors={debugData.debugState.errors}
+          memoryUpdatedEvents={debugData.debugState.memoryUpdatedEvents}
+        />
+      )}
     </div>
   );
 }

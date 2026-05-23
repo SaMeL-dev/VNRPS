@@ -1255,7 +1255,7 @@ type SettingsContextValue = {
 - 헤딩: "AI 모델 전환"
 - 본문: 안내문 + Radio 그룹
   - ◉ Claude Opus 4.7 (메인) — "라나 캐릭터 연기에 최적화"
-  - ○ Gemini 2.0 Flash (보조) — "Safety 우회, NSFW 자유도 높음"
+  - ○ Gemini 3.1 Pro (보조) — "Safety 우회, NSFW 세부묘사 자유도 높음"
 - 변경 범위 Radio (v0.1.3 갱신, ARCHITECTURE §3.4.1 / §4.6.1 정합):
   - ◉ 이 씬에 한정 (`scope: "scene"`) — "5턴 후 또는 다음날 시작 시 Claude로 자동 복귀"
   - ○ 영구 변경 (`scope: "permanent"`) — "config.yaml에 저장, 사용자 명시 재전환 시까지 유지"
