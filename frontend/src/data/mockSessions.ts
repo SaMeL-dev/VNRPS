@@ -1,7 +1,10 @@
 /**
  * mockSessions.ts
- * UI_SPEC §4.3 SessionSidebar 통합 정책 — MVP 정적 세션 목록
- * Phase 1 후반에 GET /sessions 응답으로 교체 예정
+ * UI_SPEC §4.3 SessionSidebar 통합 정책
+ *
+ * 11단계-A: GET /sessions 실제 API 결합 완료.
+ * mockSessions 배열은 더 이상 사용되지 않음.
+ * SessionItem 타입만 유지 (SessionSidebar.tsx, EpisodeCard.tsx 등에서 참조).
  */
 
 export type SessionItem = {
@@ -14,14 +17,8 @@ export type SessionItem = {
   unread?: boolean;     // 미확인 알림 (placeholder, MVP 미사용)
 };
 
-export const mockSessions: SessionItem[] = [
-  {
-    id: "default",
-    storyId: "lana_default",
-    title: "라나",
-    subtitle: "기본 에피소드",
-    cover: undefined,
-    updatedAt: "방금 전",
-    unread: false,
-  },
-];
+/**
+ * @deprecated API 결합 완료 (11단계-A). 더 이상 사용하지 않음.
+ * dev fallback 용도로 보존.
+ */
+export const mockSessions: SessionItem[] = [];

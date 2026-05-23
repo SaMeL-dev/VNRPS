@@ -1,6 +1,8 @@
 """Story Loader — 작품 폴더에서 페르소나·세계관·메타 로드.
 
-7단계에서 YAML/MD 파서 + 프롬프트 조립 연결 예정.
+11단계-A에서 `list_stories()`를 추가하여 GET /stories에서 사용한다.
+7단계 시점의 기존 메서드(load_meta, load_worldbuilding, load_persona,
+get_opening_scene)는 그대로 유지.
 """
 
 from __future__ import annotations
@@ -16,6 +18,10 @@ class StoryLoader:
 
     def __init__(self, stories_root: Path = Path("stories")) -> None:
         self._root = stories_root
+
+    @property
+    def stories_root(self) -> Path:
+        return self._root
 
     def story_path(self, story_id: str) -> Path:
         return self._root / story_id
@@ -50,3 +56,51 @@ class StoryLoader:
         """meta.yaml의 opening_scene 텍스트."""
         meta = self.load_meta(story_id)
         return meta.get("opening_scene")
+
+    # ──────────────────────────────────────────────
+    # GET /stories — API_SPEC §5.22
+    # ──────────────────────────────────────────────
+
+    def list_stories(self) -> list[dict[str, Any]]:
+        """stories/ 폴더 스캔 → meta.yaml 보유 작품 목록 반환.
+
+        각 작품마다 다음 메타 필드를 dict로 반환한다 (API_SPEC §5.22.4 참조):
+          - story_id (폴더명)
+          - title
+          - description
+          - cover_image (meta.yaml 내 상대 경로)
+          - created_by
+          - tags
+
+        meta.yaml에 누락된 필드는 안전한 기본값으로 채움.
+        반환 순서: story_id 알파벳 정렬. user_session_count / user_total_turns /
+        last_played_at은 라우터에서 sessions 폴더 스캔 후 채움.
+        """
+        if not self._root.exists():
+            return []
+
+        results: list[dict[str, Any]] = []
+        for story_dir in sorted(self._root.iterdir()):
+            if not story_dir.is_dir():
+                continue
+            meta_path = story_dir / "meta.yaml"
+            if not meta_path.exists():
+                continue
+            try:
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = yaml.safe_load(f) or {}
+            except (OSError, yaml.YAMLError):
+                continue
+
+            results.append(
+                {
+                    "story_id": story_dir.name,
+                    "title": meta.get("title", story_dir.name),
+                    "description": meta.get("description", ""),
+                    "cover_image": meta.get("cover_image"),
+                    "created_by": meta.get("created_by", ""),
+                    "tags": list(meta.get("tags") or []),
+                }
+            )
+
+        return results

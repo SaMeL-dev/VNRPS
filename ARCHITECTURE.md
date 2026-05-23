@@ -684,6 +684,7 @@ stories/
 │   │   └── ...
 │   ├── users/                 # v0.2.3 신규: 사용자별 진행 데이터 격리
 │   │   └── local/             # MVP는 "local" 고정. 클라우드 진입 시 실제 user_id
+│   │       ├── sessions_index.json   # v0.2.11 신규: 세션 메타 인덱스 (API_SPEC §5.18.4)
 │   │       └── sessions/
 │   │           ├── default/   # MVP 기본 세션
 │   │           │   ├── session.db          # SQLite 통합 영속화
@@ -1259,7 +1260,8 @@ VNRPS/
 │   │   │   ├── memory.py          # /memory/* 엔드포인트
 │   │   │   ├── settings.py        # v0.2.10 신규: GET /settings, PATCH /settings
 │   │   │   ├── llm.py             # v0.2.10 신규: POST /llm/switch
-│   │   │   └── session.py         # v0.2.10 신규: DELETE /sessions/{session_id}
+│   │   │   ├── session.py         # v0.2.10 DELETE /sessions/{session_id} + v0.2.11 GET/POST/PATCH /sessions + GET /sessions/{id}/thumbnails (§5.23)
+│   │   │   └── stories.py         # v0.2.11 신규: GET /stories (API_SPEC §5.22)
 │   │   ├── orchestrator.py
 │   │   ├── parser/
 │   │   │   └── meta_tags.py     # 메타 태그 파싱
@@ -1287,7 +1289,8 @@ VNRPS/
 │   │   ├── branch/              # v0.2.3 신규
 │   │   │   └── manager.py
 │   │   ├── session/             # v0.2.3 신규
-│   │   │   └── manager.py
+│   │   │   ├── manager.py
+│   │   │   └── index.py         # v0.2.11 신규: sessions_index.json 영속화 (load/save/upsert/remove/rebuild)
 │   │   ├── db/                  # v0.2.3 신규: SQLite 통합 영속화
 │   │   │   ├── engine.py        # SQLAlchemy engine 초기화
 │   │   │   ├── models.py        # ORM 모델 (turns, short_term, ...)
@@ -1319,7 +1322,8 @@ VNRPS/
 │   │   │   ├── __root.tsx            # SessionSidebar + SiteHeader 글로벌 마운트 + NotFound
 │   │   │   ├── index.tsx             # / (메인 화면)
 │   │   │   ├── story.$id.tsx         # /story/:id (스토리 상세)
-│   │   │   └── play.$id.tsx          # /play/:id (Play 화면, Story Head Bar 자체 사용)
+│   │   │   ├── play.$id.tsx          # /play/:id (Play 화면, Story Head Bar 자체 사용)
+│   │   │   └── episodes.tsx          # v0.2.11 신규: /episodes (UI_SPEC §6.13 EpisodesBrowser)
 │   │   ├── components/
 │   │   │   ├── SiteHeader.tsx        # v0.2.7 신규: UI_SPEC §6.1 글로벌 내비게이션 바
 │   │   │   ├── SessionSidebar.tsx    # v0.2.7 신규: UI_SPEC §6.2 좌측 세션 사이드바
@@ -1339,7 +1343,7 @@ VNRPS/
 │   │   │   ├── useSceneStream.ts
 │   │   │   └── useRegenCandidates.ts  # v0.2.3 신규
 │   │   ├── data/                     # v0.2.7 신규: MVP 정적 mock (Phase 1 후반 API 응답으로 교체)
-│   │   │   ├── mockSessions.ts       # UI_SPEC §4.3·§6.2 SessionItem 타입 + 정적 배열
+│   │   │   ├── mockSessions.ts       # v0.2.11 deprecated: SessionItem 타입만 유지, 배열은 GET /sessions로 대체
 │   │   │   └── stories.ts            # UI_SPEC §4.4 Story 타입 + 작품 목록
 │   │   └── contexts/
 │   │       ├── SettingsContext.tsx
@@ -1356,6 +1360,7 @@ VNRPS/
 │       ├── scenes/
 │       ├── users/                          # v0.2.3 신규: 사용자별 진행 격리
 │       │   └── local/                      # MVP는 "local" 고정
+│       │       ├── sessions_index.json     # v0.2.11 신규: 세션 메타 인덱스 (API_SPEC §5.18.4)
 │       │       └── sessions/
 │       │           ├── default/
 │       │           │   ├── session.db      # v0.2.3 신규: SQLite 통합 영속화

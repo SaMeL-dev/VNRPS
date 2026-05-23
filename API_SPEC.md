@@ -44,6 +44,7 @@
    - 5.20 `PATCH /sessions/{session_id}` (세션 메타 갱신) — v0.2.0 신규
    - 5.21 `DELETE /sessions/{session_id}` (세션 삭제) — v0.2.0 신규
    - 5.22 `GET /stories` (작품 목록) — v0.2.0 신규
+   - 5.23 `GET /sessions/{session_id}/thumbnails` (세션 썸네일 후보 목록) — v0.2.11 신규
 6. SSE 이벤트 프로토콜
 7. 외부 서비스 호출 명세
 8. LLM 프롬프트 조립 순서
@@ -1262,6 +1263,41 @@ X-User-Id: local
 - `thumbnail_path`가 null → 작품 썸네일 상속 (`stories/{story_id}/meta.yaml`의 `cover_image`)
 - `thumbnail_path`가 설정됨 → 해당 세션의 scene_cache 이미지
 
+#### 5.18.4 부수 동작 (v0.2.11 신규 — 인덱스 기반 조회)
+
+세션 메타가 세션별 `session.db`에 분산되어 있으므로 N×DB 조회 비용을 피하기 위해 작품별 인덱스 파일 `stories/{story_id}/users/{user_id}/sessions_index.json`을 영속화한다.
+
+1. **인덱스 우선 사용**: GET /sessions는 인덱스 파일에서 즉시 메타를 읽어 응답한다. 첫 호출도 즉시 (N=수백까지 일정 성능).
+2. **인덱스 부재 자동 rebuild**: 인덱스 파일이 없거나 손상된 경우 폴더 스캔 + N×session.db 조회로 자동 재구성 후 저장 (옵션 A fallback). 사용자에게 노출되지 않음.
+3. **동기화 4지점**: 인덱스는 다음 시점에 동기 갱신된다.
+   - `POST /sessions` (§5.19): 신규 세션 entry upsert
+   - `PATCH /sessions/{id}` (§5.20): 갱신된 메타 미러
+   - `DELETE /sessions/{id}` (§5.21): entry 제거
+   - `POST /scene/branch` (§5.7): `branch_completed` SSE 송출 **직전**에 신규 자식 세션 upsert
+4. **인덱스 스키마** (`sessions_index.json` v1):
+   ```json
+   {
+     "schema_version": 1,
+     "updated_at": "<ISO8601>",
+     "sessions": [
+       {
+         "session_id": "<uuid>",
+         "title": "...",
+         "thumbnail_path": "scene_cache/42.png" | null,
+         "turn_count": 0,
+         "current_day": 1,
+         "last_played_at": "<ISO8601>",
+         "created_at": "<ISO8601>",
+         "parent_session_id": null | "<uuid>",
+         "branched_from_turn_id": null | int
+       }
+     ]
+   }
+   ```
+5. **`current_time_of_day` 미저장**: 인덱스는 `current_day`만 보유. GET /sessions 응답의 `current_time_of_day`는 기본값 "오후" 반환. Play 진입 시 `SceneStateResponse`(§5.4)가 정확값 송출.
+6. **동기화 실패 정책**: 인덱스 쓰기 실패는 best-effort 처리 (로깅 + 메인 API 응답은 성공). `POST /sessions/rebuild_index` (§5.24)로 회복.
+7. **atomic write**: 인덱스 파일 갱신은 tmp 파일 후 `os.replace`로 atomic 보장. 부분 쓰기 위험 차단.
+
 ---
 
 ### 5.19 `POST /sessions` (v0.2.0 신규)
@@ -1377,7 +1413,7 @@ X-User-Id: local
 2. 세션 폴더 전체 삭제 (`session.db`, `chroma_db/`, `scene_cache/`)
 3. `sessions` 테이블에서 row DELETE (현재는 sessions 테이블이 세션별 DB에 있어서 폴더 삭제로 자동 정리)
 
-**parent/child 처리**: 분기로 파생된 자식 세션은 부모 삭제와 무관하게 독립 유지. 자식 세션의 `parent_session_id`만 null로 갱신.
+**parent/child 처리**: 분기로 파생된 자식 세션은 부모 삭제와 무관하게 독립 유지. 자식 세션의 `parent_session_id`는 그대로 유지 (분기 메타 보존, dangling 허용). 부모 추적 실패는 UI가 "분기 출신: 삭제됨" 배지 또는 disabled 상태로 처리. (v0.2.11 정정: 구 NULL 갱신 정책 → SPEC.md S-20 정합으로 KEEP 정책 채택. 본 도메인은 서사 분기 메타 보존을 데이터 무결성보다 우선.)
 
 #### 5.21.5 default 세션 삭제
 
@@ -1436,6 +1472,150 @@ tags:
   - 일상
   - 성인
 ```
+
+---
+
+### 5.23 `GET /sessions/{session_id}/thumbnails` (v0.2.11 신규)
+
+#### 5.23.1 개요
+특정 세션의 `scene_cache/` 폴더에서 **영속화된** 이미지 파일 목록 반환. EpisodeCard의 ThumbGalleryModal (S-19 썸네일 변경 흐름)에서 사용.
+
+`{turn_id}_regen_*.png` 패턴의 휘발성 후보 이미지는 응답에서 제외한다 (CLAUDE.md §12 Forbidden 7 — regen_candidates 휘발성 정책 정합).
+
+#### 5.23.2 요청
+
+```http
+GET /sessions/b3e4f7c2-1a8d-4f5e-9c3a-7b1e2d4f8a6c/thumbnails HTTP/1.1
+X-User-Id: local
+X-Story-Id: lana_default
+```
+
+| 헤더 | 필수 | 값 | 비고 |
+|---|---|---|---|
+| `X-User-Id` | 선택 | 임의 문자열 | 미전송 시 `local` 자동 적용 |
+| `X-Story-Id` | 선택 | 스토리 폴더명 | 미전송 시 `config.story.active` 사용 |
+
+쿼리 파라미터 없음.
+
+#### 5.23.3 응답 (200)
+
+```json
+{
+  "session_id": "b3e4f7c2-1a8d-4f5e-9c3a-7b1e2d4f8a6c",
+  "total": 3,
+  "thumbnails": [
+    {
+      "turn_id": 12,
+      "filename": "12.png",
+      "image_url": "/scene/image/12",
+      "created_at": "2026-05-23T10:00:00+09:00"
+    },
+    {
+      "turn_id": 38,
+      "filename": "38.png",
+      "image_url": "/scene/image/38",
+      "created_at": "2026-05-23T11:14:00+09:00"
+    },
+    {
+      "turn_id": 42,
+      "filename": "42.png",
+      "image_url": "/scene/image/42",
+      "created_at": "2026-05-23T11:32:00+09:00"
+    }
+  ]
+}
+```
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `session_id` | string | 요청한 세션 ID (path 그대로) |
+| `total` | int | thumbnails 배열 길이 |
+| `thumbnails` | array | 영속화된 이미지 목록. turn_id 오름차순 정렬 |
+| `thumbnails[].turn_id` | int | 파일명에서 추출한 정수 turn_id |
+| `thumbnails[].filename` | string | `{turn_id}.png` 형식 파일명 |
+| `thumbnails[].image_url` | string | 정적 서빙 URL (`/scene/image/{turn_id}`). §5.11 엔드포인트로 라우팅 |
+| `thumbnails[].created_at` | string (ISO8601) | 파일 mtime — 파일시스템 기준 |
+
+#### 5.23.4 필터링 규칙
+
+1. `{turn_id}.png` 형식만 포함 (정규식 `^\d+\.png$`)
+2. `{turn_id}_regen_*.png` 패턴 휘발성 후보는 **제외** (Forbidden 7 정합)
+3. 파일이 아닌 항목(서브폴더 등)은 무시
+4. turn_id 정수 오름차순 정렬
+
+#### 5.23.5 빈 상태 정책
+
+- `scene_cache/` 폴더 자체가 없거나, 폴더는 있으나 매치되는 파일이 0개 → `200 OK` + `total=0` + `thumbnails: []`
+- 빈 상태는 정상 응답. SPEC.md S-19 에러 케이스 "scene_cache 비어 있음"은 프론트가 `thumbnails.length === 0`으로 처리
+
+#### 5.23.6 에러
+
+| 코드 | HTTP | 조건 |
+|---|---|---|
+| `SESSION_NOT_FOUND` | 404 | 세션 폴더(`stories/{story_id}/users/{user_id}/sessions/{session_id}`)가 존재하지 않음 |
+
+#### 5.23.7 SPEC.md S-19 정합
+
+SPEC.md S-19 step 2의 "또는 별도 갤러리 엔드포인트" 허용 영역 구현. 프론트는 본 엔드포인트로 후보 목록을 받아 그리드를 렌더하고, 사용자가 이미지를 선택하면 `PATCH /sessions/{session_id}` (`thumbnail_path: "scene_cache/{turn_id}.png"`)로 변경 확정한다.
+
+---
+
+### 5.24 `POST /sessions/rebuild_index` (v0.2.11 신규)
+
+#### 5.24.1 개요
+`sessions_index.json` 메타 인덱스 파일을 폴더 스캔 + 각 session.db 조회 결과로 재구성. 인덱스 손상 / 외부 수동 폴더 변경 / 스키마 버전 불일치 시 회복용 엔드포인트.
+
+§5.18.4 동기화 4지점이 실패한 경우 또는 운영자가 인덱스 정합성을 강제 갱신하고자 할 때 사용.
+
+#### 5.24.2 요청
+
+```http
+POST /sessions/rebuild_index?story_id=lana_default HTTP/1.1
+X-User-Id: local
+```
+
+| 쿼리 파라미터 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `story_id` | string | ✓ | 인덱스를 재구성할 작품 폴더명 |
+
+#### 5.24.3 응답 (200)
+
+```json
+{
+  "rebuilt": true,
+  "story_id": "lana_default",
+  "total_sessions": 12
+}
+```
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `rebuilt` | bool | 재구성 성공 시 `true` |
+| `story_id` | string | 요청한 story_id |
+| `total_sessions` | int | 재구성된 인덱스 안 세션 entry 개수 |
+
+#### 5.24.4 에러
+
+| 코드 | HTTP | 조건 |
+|---|---|---|
+| `STORY_NOT_FOUND` | 404 | `story_id` 작품이 존재하지 않음 |
+| `INDEX_REBUILD_FAILED` | 500 | 폴더 스캔 / session.db 조회 / 파일 쓰기 실패 |
+
+#### 5.24.5 사용 시점
+
+- 사용자가 외부 도구로 세션 폴더 직접 수정 후
+- `sessions_index.json` 파일이 손상되었을 때
+- 인덱스 `schema_version` 불일치 시 (마이그레이션 보조)
+- 운영자 디버깅 / 정합 검증 보조
+
+#### 5.24.6 부수 동작
+
+1. 폴더 스캔: `stories/{story_id}/users/{user_id}/sessions/*/session.db`
+2. 각 session.db에서 `sessions` 테이블 row + `turns` 테이블 마지막 row 조회
+3. 인덱스 dict 구성 + atomic write (`tmp` 후 `os.replace`)
+4. 응답으로 `total_sessions` 반환
+
+본 엔드포인트는 `branch_completed` 등 SSE 이벤트 송출하지 않음 (운영 보조용).
 
 ---
 
