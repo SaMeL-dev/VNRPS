@@ -13,7 +13,7 @@ class ClaudeConfig(BaseModel):
 
 
 class GeminiConfig(BaseModel):
-    model: str = "gemini-2.0-flash-exp"
+    model: str = "gemini-3.1-pro-preview"
     api_key: str = ""
     temperature: float = 1.1
     safety_block_none: bool = True

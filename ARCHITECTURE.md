@@ -401,7 +401,7 @@ Refusal Detector: 첫 200자 거부 패턴 매칭?
 **호출 형태 (Gemini, fallback)**
 - OLVT의 `gemini_llm.py` 모듈 그대로 이식
 - Safety settings: `BLOCK_NONE` (Gemini SDK 공식 옵션)
-- 모델: `gemini-2.0-flash-exp` 또는 사용자 지정
+- 모델: `gemini-3.1-pro-preview` 또는 사용자 지정 (v0.2.11 정합 — NSFW 세부묘사 품질 우선, preview 엔드포인트 호출)
 
 **거부 감지 로직 (API_SPEC §9 그대로)**
 ```python
@@ -734,7 +734,7 @@ llm:
     max_tokens: 4096
 
   gemini:
-    model: "gemini-2.0-flash-exp"
+    model: "gemini-3.1-pro-preview"
     api_key: ""                 # 환경변수 GEMINI_API_KEY 우선
     temperature: 1.1
     safety_block_none: true     # OLVT 패턴

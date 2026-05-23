@@ -18,7 +18,7 @@ class GeminiAdapter:
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-2.0-flash-exp",
+        model: str = "gemini-3.1-pro-preview",
         temperature: float = 1.1,
     ) -> None:
         self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "")

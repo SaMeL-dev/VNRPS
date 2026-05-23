@@ -1304,7 +1304,7 @@ export default function Play() {
         currentProvider={settings.activeProvider}
         onSwitched={(newProvider: ActiveProvider) => {
           updateSettings({ activeProvider: newProvider });
-          showToast(`LLM이 ${newProvider === "claude" ? "Claude Opus 4.7" : "Gemini 2.0 Flash"}로 전환됐습니다.`, 3000);
+          showToast(`LLM이 ${newProvider === "claude" ? "Claude Opus 4.7" : "Gemini 3.1 Pro"}로 전환됐습니다.`, 3000);
         }}
         sessionId={settings.sessionId}
         storyId={storyId}
@@ -1337,7 +1337,7 @@ export default function Play() {
           }).then(async (res) => {
             if (res.ok) {
               updateSettings({ activeProvider: "gemini" });
-              showToast("Gemini 2.0 Flash로 전환됐습니다. 재시도합니다…", 3000);
+              showToast("Gemini 3.1 Pro로 전환됐습니다. 재시도합니다…", 3000);
               // Gemini로 자동 재호출
               const retryInput = lastInputRef.current;
               if (retryInput) sendTurn(retryInput);

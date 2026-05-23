@@ -713,7 +713,7 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
       "max_tokens": 4096
     },
     "gemini": {
-      "model": "gemini-2.0-flash-exp",
+      "model": "gemini-3.1-pro-preview",
       "api_key": "***MASKED***",
       "temperature": 1.1,
       "safety_block_none": true
@@ -1890,7 +1890,7 @@ OLVT의 `src/open_llm_vtuber/chat/stateless_llm/gemini_llm.py`를 그대로 이�
 - `chat_completion(messages, system_prompt)` 메서드 시그니처를 본 프로젝트 LLM Adapter 인터페이스에 맞춤
 - 응답 스트림을 SSE로 그대로 흘림 (OLVT는 음성 출력용으로 텍스트 전체 수집했지만 VNRPS는 토큰 단위 송출)
 - `safety_settings` 그대로 유지 (`BLOCK_NONE` 4종)
-- `model: "gemini-2.0-flash-exp"` 또는 사용자 지정
+- `model: "gemini-3.1-pro-preview"` 또는 사용자 지정 (v0.2.11 정합 — NSFW 세부묘사 품질 우선, preview 엔드포인트 호출)
 
 **호출 형태**:
 ```python
@@ -1898,7 +1898,7 @@ import google.generativeai as genai
 
 genai.configure(api_key=os.environ["GEMINI_API_KEY"])
 model = genai.GenerativeModel(
-    model_name="gemini-2.0-flash-exp",
+    model_name="gemini-3.1-pro-preview",
     safety_settings={
         HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
         HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
@@ -2645,7 +2645,7 @@ class ClaudeConfig(BaseModel):
     max_tokens: int = 4096
 
 class GeminiConfig(BaseModel):
-    model: str = "gemini-2.0-flash-exp"
+    model: str = "gemini-3.1-pro-preview"
     api_key: str = ""
     temperature: float = 1.1
     safety_block_none: bool = True

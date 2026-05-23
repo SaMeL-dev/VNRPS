@@ -312,7 +312,7 @@ export default function SettingsPanel({
   const providerLabel =
     settings.activeProvider === "claude"
       ? "Claude Opus 4.7"
-      : "Gemini 2.0 Flash";
+      : "Gemini 3.1 Pro";
 
   return (
     <>

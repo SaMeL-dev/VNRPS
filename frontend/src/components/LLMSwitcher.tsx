@@ -144,8 +144,8 @@ export default function LLMSwitcher({
             value="gemini"
             selected={selectedProvider === "gemini"}
             onChange={() => setSelectedProvider("gemini")}
-            title="Gemini 2.0 Flash (보조)"
-            description="Safety 우회, NSFW 자유도 높음"
+            title="Gemini 3.1 Pro (보조)"
+            description="Safety 우회, NSFW 세부묘사 자유도 높음"
           />
         </div>
 
