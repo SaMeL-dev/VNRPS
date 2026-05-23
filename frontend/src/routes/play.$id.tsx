@@ -29,6 +29,7 @@ import {
   type ChangeEvent,
 } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { toast } from "sonner";
 import SettingsPanel from "../components/SettingsPanel";
 import LLMSwitcher, { RefusalDialog } from "../components/LLMSwitcher";
 import DebugConsole, { useDebugConsoleData } from "../components/DebugConsole";
@@ -207,12 +208,11 @@ export default function Play() {
   // 추천답변
   const [currentSuggestions, setCurrentSuggestions] = useState<string[]>([]);
 
-  // Toast 메시지 (진행 중 분기 Toast는 별도 branchToast)
-  const [toast, setToast] = useState<string | null>(null);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 분기 진행 Toast (branch_completed 전까지 지속 — Sonner dismiss용 ID)
+  const branchToastIdRef = useRef<string | number | null>(null);
 
-  // 분기 진행 Toast (branch_completed 전까지 지속)
-  const [branchToast, setBranchToast] = useState<string | null>(null);
+  // 이 세션 삭제 다이얼로그
+  const [sessionDeleteDialogOpen, setSessionDeleteDialogOpen] = useState(false);
 
   // 헤더 메뉴 열림 여부
   const [headMenuOpen, setHeadMenuOpen] = useState(false);
@@ -281,12 +281,10 @@ export default function Play() {
   // 분기 진행 중 새 세션 ID 보관 (branch_completed 전환 시 사용)
   const pendingBranchSessionIdRef = useRef<string | null>(null);
 
-  // ---- Toast 표시 ----
+  // ---- Toast 표시 (Sonner) ----
 
   const showToast = useCallback((msg: string, durationMs = 3000) => {
-    setToast(msg);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), durationMs);
+    toast(msg, { duration: durationMs });
   }, []);
 
   // ---- SSE 핸들러 ----
@@ -520,7 +518,8 @@ export default function Play() {
 
   const handleBranchStarted = useCallback((payload: BranchStartedPayload) => {
     pendingBranchSessionIdRef.current = payload.new_session_id;
-    setBranchToast("새 에피소드 생성 중…");
+    // Sonner loading toast — id 보관하여 나중에 dismiss/update 가능
+    branchToastIdRef.current = toast.loading("새 에피소드 생성 중…", { duration: Infinity });
     setIsInputDisabled(true);
   }, []);
 
@@ -533,12 +532,22 @@ export default function Play() {
     };
     const label = stageLabel[payload.stage] ?? payload.stage;
     const pct = Math.round(payload.progress * 100);
-    setBranchToast(`${label}… (${pct}%)`);
+    // 기존 loading toast 업데이트
+    if (branchToastIdRef.current !== null) {
+      toast.loading(`${label}… (${pct}%)`, {
+        id: branchToastIdRef.current,
+        duration: Infinity,
+      });
+    }
   }, []);
 
   const handleBranchCompleted = useCallback(
     (payload: BranchCompletedPayload) => {
-      setBranchToast(null);
+      // loading toast dismiss
+      if (branchToastIdRef.current !== null) {
+        toast.dismiss(branchToastIdRef.current);
+        branchToastIdRef.current = null;
+      }
       setIsInputDisabled(false);
       pendingBranchSessionIdRef.current = null;
 
@@ -561,7 +570,10 @@ export default function Play() {
 
   const handleBranchFailed = useCallback(
     (payload: BranchFailedPayload) => {
-      setBranchToast(null);
+      if (branchToastIdRef.current !== null) {
+        toast.dismiss(branchToastIdRef.current);
+        branchToastIdRef.current = null;
+      }
       setIsInputDisabled(false);
       pendingBranchSessionIdRef.current = null;
       // branch_failed → ConfirmDialog (S-13, UI_SPEC §7.4)
@@ -1086,7 +1098,7 @@ export default function Play() {
                   {/* 이 세션 삭제 */}
                   <button
                     className="w-full text-left px-4 py-2 text-[13px] hover:bg-black/5 transition-colors text-red-500"
-                    onClick={() => { setHeadMenuOpen(false); setSettingsPanelOpen(true); }}
+                    onClick={() => { setHeadMenuOpen(false); setSessionDeleteDialogOpen(true); }}
                   >
                     이 세션 삭제
                   </button>
@@ -1226,29 +1238,7 @@ export default function Play() {
         </div>
       </div>
 
-      {/* ===== Toast (일반) ===== */}
-      {toast && (
-        <div
-          className="fixed bottom-28 left-1/2 -translate-x-1/2 z-50
-                     frost-card px-4 py-2 rounded-[22px] text-[13px] text-[#3e3e3e]
-                     shadow-md pointer-events-none"
-        >
-          {toast}
-        </div>
-      )}
-
-      {/* ===== Branch 진행 Toast (지속형) ===== */}
-      {branchToast && (
-        <div
-          className="fixed bottom-40 left-1/2 -translate-x-1/2 z-50
-                     frost-card px-5 py-3 rounded-[22px] text-[13px] text-[#3e3e3e]
-                     shadow-md flex items-center gap-2"
-        >
-          <span className="inline-block h-3 w-3 rounded-full border-2 border-[#007aff]
-                           border-t-transparent animate-spin" />
-          {branchToast}
-        </div>
-      )}
+      {/* Toast는 Sonner <Toaster /> (__root.tsx 글로벌 마운트) 사용 */}
 
       {/* ===== 다이얼로그들 ===== */}
 
@@ -1285,6 +1275,33 @@ export default function Play() {
         description={fatalErrorDialog.message}
         confirmLabel="닫기"
         onConfirm={() => setFatalErrorDialog((prev) => ({ ...prev, open: false }))}
+      />
+
+      {/* 이 세션 삭제 다이얼로그 (UI_SPEC §5.3.3 ⋯ 메뉴 6번, D-2) */}
+      <SimpleConfirmDialog
+        open={sessionDeleteDialogOpen}
+        onClose={() => setSessionDeleteDialogOpen(false)}
+        title="이 세션을 삭제하시겠어요?"
+        description={"삭제하면 모든 대화 기록과 메모리가 영구적으로 사라집니다.\n되돌릴 수 없습니다."}
+        confirmLabel="삭제"
+        destructive
+        onConfirm={() => {
+          setSessionDeleteDialogOpen(false);
+          void fetch(`/sessions/${settings.sessionId}`, {
+            method: "DELETE",
+            headers: {
+              "X-User-Id": settings.userId,
+              "X-Story-Id": storyId,
+            },
+          })
+            .then(() => {
+              showToast("세션이 삭제됐습니다.", 2000);
+              setTimeout(() => void navigate({ to: "/" }), 1500);
+            })
+            .catch(() => {
+              showToast("세션 삭제에 실패했습니다. 다시 시도해주세요.", 4000);
+            });
+        }}
       />
 
       {/* ===== SettingsPanel (UI_SPEC §6.10) ===== */}

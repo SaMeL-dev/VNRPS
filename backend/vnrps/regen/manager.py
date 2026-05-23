@@ -28,6 +28,7 @@ from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
     ErrorPayload,
+    RefusalDetectedPayload,
     RegenCompletedPayload,
     RegenStartedPayload,
     SceneImagePayload,
@@ -220,6 +221,17 @@ class RegenManager:
                     refusal = check_refusal(full_response)
                     if refusal.is_refusal:
                         user_action = refusal_retry_count >= max_retries
+                        # API_SPEC §5.13.3 (v0.2.14): Regen 흐름도 매 거부마다
+                        # refusal_detected 발화. 페이로드에 candidate_id 포함.
+                        await emitter.emit_refusal_detected(
+                            RefusalDetectedPayload(
+                                retry_count=refusal_retry_count,
+                                detected_pattern=refusal.pattern or "",
+                                raw_excerpt=refusal.excerpt or "",
+                                user_action_required=user_action,
+                                candidate_id=next_candidate_id,
+                            )
+                        )
                         if user_action:
                             await emitter.emit_turn_paused(
                                 TurnPausedPayload(

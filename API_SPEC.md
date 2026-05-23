@@ -914,6 +914,7 @@ data: {"turn_id": 142, "candidate_id": 2, "completed_at": "2026-05-14T14:30:04+0
 - 모든 페이로드에 `candidate_id` 필드 추가 (재생성 후보 식별용)
 - `memory_updated`는 발화 X (마지막 턴 정착 전이라 메모리 갱신 안 함)
 - `token_usage`는 debug 모드 시 발화
+- `refusal_detected`는 발화 O (v0.2.14 정합화 — `/scene/turn`과 동일 발화 패턴). 페이로드에 `candidate_id` 추가. retry 1회 후 max retry 초과 시 `turn_paused` 종료
 
 `candidate_id`는 백엔드가 자동 부여 (0부터 시작, 같은 turn_id 내 카운팅). 이전 후보들은 그대로 유지됨.
 
@@ -1667,7 +1668,7 @@ retry: <optional_reconnect_ms>
 | 13 | `branch_progress` | 복사 단계 변경마다 | 4~여러 회 | stage별 진행률 |
 | 14 | `branch_completed` | 모든 복사 완료 | 1회 | 새 세션 메타 포함 |
 
-**보조 이벤트 (2종)**
+**보조 이벤트 (3종)**
 
 | # | 이벤트 | 발화 시점 | 발화 횟수 | 비고 |
 |---|---|---|---|---|
@@ -1764,7 +1765,8 @@ retry: <optional_reconnect_ms>
   "retry_count": 0,
   "detected_pattern": "I can't continue",
   "raw_excerpt": "I'm sorry, but I can't continue with this scenario...",
-  "user_action_required": false
+  "user_action_required": false,
+  "candidate_id": null
 }
 ```
 
@@ -1774,6 +1776,7 @@ retry: <optional_reconnect_ms>
 | `detected_pattern` | string | 매칭된 정규식 원본 문자열 |
 | `raw_excerpt` | string | 응답 첫 200자 (디버그용) |
 | `user_action_required` | bool | true면 다음 이벤트는 `turn_paused` |
+| `candidate_id` | int \| null | Regenerate 컨텍스트에서만 채움 (v0.2.14 신규). `/scene/turn` 흐름은 항상 `null` |
 
 #### 6.3.6 `suggestions`
 ```json
@@ -1896,7 +1899,7 @@ retry: <optional_reconnect_ms>
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
-| `stage` | enum | `"llm_call"` \| `"tts_call"` \| `"image_call"` \| `"memory"` \| `"internal"` \| `"branch"` |
+| `stage` | enum | `"llm_call"` \| `"tts_call"` \| `"image_call"` \| `"memory"` \| `"internal"` \| `"validation"` \| `"branch"` |
 | `code` | string | 에러 코드 |
 | `message` | string | 사람 판독용 메시지 |
 | `fatal` | bool | true면 `turn_paused` 또는 `turn_complete`로 종료. false면 폴백 적용 후 계속 |
@@ -3213,11 +3216,8 @@ class MemoryRepository:
         """반환: 삭제된 행 수"""
         ...
 
-    async def copy_all(self, source_session_id: str,
-                       target_session_id: str) -> dict[str, int]:
-        """분기용 (동일 DB 내). 4계층 전체 복사.
-        반환: {short_term: N, long_term: N, relations: N, goals: N}"""
-        ...
+    # v0.2.14 정정: copy_all 제거. 9-A 패치에서 copy_across_db가 4계층 일괄 책임 이관받음.
+    # 동일 DB 내 단일 tier 복사 보조는 별도 메서드로 분리하지 않음 (사용처 0건).
 
     async def copy_across_db(self, target_session: "AsyncSession",
                              source_session_id: str,

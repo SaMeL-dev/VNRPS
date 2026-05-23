@@ -48,6 +48,7 @@ class RefusalDetectedPayload(BaseModel):
     detected_pattern: str
     raw_excerpt: str
     user_action_required: bool = False
+    candidate_id: Optional[int] = None
 
 
 class SuggestionsPayload(BaseModel):

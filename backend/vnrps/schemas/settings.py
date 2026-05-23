@@ -41,7 +41,7 @@ class SuggestionsConfig(BaseModel):
 class ImageConfig(BaseModel):
     enabled: bool = True
     endpoint: str = "http://127.0.0.1:8188"
-    workflow_path: str = "workflows/sdxl_anime.json"
+    workflow_path: str = "backend/vnrps/image/workflows/sdxl_anime.json"
     generation_strategy: Literal["every_turn", "scene_change_only"] = "every_turn"
     queue_max: int = 3
     prompt_node_id: str = "6"

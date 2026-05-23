@@ -222,7 +222,7 @@ export default function DebugConsole({
             "X-Session-Id": settings.sessionId,
             "X-Story-Id": settings.storyId,
           },
-          body: JSON.stringify({ tier: "working_context" }),
+          body: JSON.stringify({ tier: "working" }),
         }).then((r) => r.json() as Promise<MemoryListResponse>),
         fetch("/memory/list", {
           method: "POST",
