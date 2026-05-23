@@ -1,8 +1,8 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.4 (scope=scene 결박 + memory_updated trigger enum 재정의 + summary JSON slot_type 명세 + debug 세부 필드 보강)
-> **Last Updated:** 2026-05-22
+> **Version:** 0.2.13 (Output Order 동적 suffix 이동 — image/suggestions 토글 변화 캐시 무효화 회피 + LLM "방금 본 지시" 효과)
+> **Last Updated:** 2026-05-23
 > **참조 문서:** `ARCHITECTURE.md`
 
 ---
@@ -244,7 +244,7 @@ event: memory_updated
 data: {"tier": "short_term", "entry_id": "st_007", "action": "added"}
 
 event: token_usage
-data: {"input_tokens": 3210, "output_tokens": 412, "model": "claude-opus-4-7", "cost_usd": 0.0892}
+data: {"input_tokens": 1240, "output_tokens": 412, "model": "claude-opus-4-7", "cost_usd": 0.0892, "cache_read_tokens": 4523, "cache_creation_tokens": 0}
 
 event: turn_complete
 data: {"turn_id": 142, "duration_ms": 4820, "completed_at": "2026-05-06T14:30:04+09:00"}
@@ -1828,7 +1828,7 @@ retry: <optional_reconnect_ms>
 #### 6.3.8 `token_usage`
 ```json
 {
-  "input_tokens": 3210,
+  "input_tokens": 1240,
   "output_tokens": 412,
   "model": "claude-opus-4-7",
   "cost_usd": 0.0892,
@@ -1837,11 +1837,21 @@ retry: <optional_reconnect_ms>
     "memory_context": 980,
     "user_input": 380,
     "response": 412
-  }
+  },
+  "cache_read_tokens": 4523,
+  "cache_creation_tokens": 0
 }
 ```
 
 `debug.enabled: true`일 때만 발화. 프론트 디버그 콘솔에서 표시.
+
+**v0.2.12 (11단계-B)**: `cache_read_tokens` / `cache_creation_tokens` 추가. Claude 프롬프트 캐싱(ephemeral 1h) 적중 통계.
+- `cache_read_tokens`: 캐시 적중분 (재사용된 입력 토큰, multiplier 0.10×).
+- `cache_creation_tokens`: 캐시 쓰기분 (첫 호출 또는 TTL 만료 후 재쓰기, multiplier 2.00×).
+- 첫 호출: `cache_creation_tokens > 0`, `cache_read_tokens = 0`.
+- 두 번째 호출 이후 (TTL 내): `cache_read_tokens > 0`, `cache_creation_tokens = 0`.
+- Gemini 호출 시에는 두 필드 모두 0 (Gemini는 명시적 캐시 API 미지원).
+- Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. 정적 prefix가 4096 미만이면 `cache_control` 마커는 silently ignored되어 두 필드 모두 0으로 떨어짐.
 
 #### 6.3.9 `turn_complete`
 ```json
@@ -2061,6 +2071,46 @@ async with client.messages.stream(
 - `[SUGGESTIONS: |||...|||...|||...|||]` → 추출 후 분할, 본문에서 제거
 
 **거부 감지**: §9 패턴 기반. 첫 200자 이내 매칭 시 거부로 판정.
+
+**프롬프트 캐싱 (v0.2.12, 11단계-B)**:
+
+`system` 파라미터는 단일 문자열 외에 content block 배열도 수용. 정적 prefix 마지막 블록에 `cache_control: {"type": "ephemeral", "ttl": "1h"}` 부착 시 1시간 TTL 캐시 적중.
+
+```python
+async with client.messages.stream(
+    model="claude-opus-4-7",
+    max_tokens=4096,
+    temperature=1.0,
+    system=[
+        # 정적 prefix ([1]): 매 턴 동일. NSFW + Hard Limits + 라나 페르소나 + 메타 태그 가이드 통합 블록.
+        {
+            "type": "text",
+            "text": "[1] Persona\n...",
+            "cache_control": {"type": "ephemeral", "ttl": "1h"},
+        },
+        # 동적 suffix ([4]~[10]): 매 턴 변동, cache 마커 X
+        {"type": "text", "text": "[4] Relations / Goals\n..."},
+        {"type": "text", "text": "[5] Worldbuilding\n..."},
+        {"type": "text", "text": "[6] Long-term Memory\n..."},
+        {"type": "text", "text": "[7] Short-term Memory\n..."},
+        {"type": "text", "text": "[8] User Note\n..."},
+        {"type": "text", "text": "[9] Time Meta\n..."},
+        # [10] Output Order — v0.2.13에서 정적 → 동적 이동.
+        # image/suggestions 토글 변화가 잦은 도메인 특성 반영 + LLM "방금 본 지시" 효과.
+        {"type": "text", "text": "[10] Output Order\n..."},
+    ],
+    messages=[...],
+) as stream:
+    ...
+    final = stream.get_final_message()
+    # usage.cache_read_input_tokens / usage.cache_creation_input_tokens 추출
+```
+
+**제약**:
+- Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. 미만이면 `cache_control` 마커가 silently ignored됨.
+- 비용 multiplier: cache write 2.00× (첫 턴 1회), cache read 0.10× (이후).
+- 캐시 무효화 케이스 (v0.2.13 갱신): PERSONA.md 본문 수정, 정적 prefix 구성/순서 변경, 1시간 이상 자리 비움. (구 "image/suggestions 토글 변화" 케이스는 v0.2.13에서 Output Order를 동적 suffix로 이동하여 해소.)
+- Gemini는 명시적 캐시 API 미지원 → 호출 시 content block 배열은 단일 문자열로 변환.
 
 ### 7.2 Gemini API (수동 fallback)
 
@@ -2359,6 +2409,23 @@ ARCHITECTURE 3.3의 9단계를 그대로 반영. 시스템 프롬프트와 messa
 [9] 시간축 메타 (시스템 자동)
     "현재 시점: DAY 3, 저녁. 글로벌 턴 ID: 142."
 ```
+
+**v0.2.13 — 캐시 단위 분류 (Output Order 동적 이동)**:
+
+| 분류 | 블록 | 캐시 동작 |
+|---|---|---|
+| 정적 prefix | [1] NSFW + Hard Limits + Persona + 메타 태그 가이드 (코드 레벨 단일 블록) | `cache_control: {"type":"ephemeral","ttl":"1h"}` 부착 |
+| 동적 suffix | [4] Relations/Goals, [5] Worldbuilding\*, [6] Long-term, [7] Short-term, [8] User Note, [9] Time Meta, **[10] Output Order** | cache 마커 X |
+
+\* [5] Worldbuilding은 정적이지만 SoT 순서상 [4] 뒤에 위치. 캐시 미적용. Phase 2 SoT 순서 재검토 시 정적 prefix로 이동 가능.
+
+**v0.2.13 변경 사유 (Output Order 동적 이동)**:
+- 사용자 (사멜) 실사용 패턴 검토 결과: image/suggestions 토글 변화 빈도가 매 턴 가능 (NSFW 진입 시 image OFF, 빠른 페이싱 시 image OFF, 추천답변 직접 타이핑 시 suggestions OFF 등). "토글 변경 빈도 낮음" 가정은 환각.
+- Output Order를 동적 suffix 마지막으로 이동 → 토글 변화 시 캐시 무효화 회피 + UX 자유 보장.
+- 부가 효과: 응답 직전 노출되어 LLM "방금 본 지시" 효과로 출력 형식 준수도 향상 가능.
+- 정적 prefix는 [1] Persona 통합 블록만으로 4096 tokens 초과 보장 (PERSONA.md 전문이 충분히 김). `_warn_if_cache_underflow`가 매 호출 자동 점검.
+
+자세한 호출 형태는 §7.1 "프롬프트 캐싱" 절 참조.
 
 ### 8.2 Messages (Claude의 `messages` 파라미터)
 
@@ -2745,6 +2812,14 @@ class TokenUsagePayload(BaseModel):
     model: str
     cost_usd: float
     breakdown: Optional[dict] = None
+    # v0.2.12 (11단계-B): Claude 프롬프트 캐싱 적중 통계.
+    # Gemini 호출 시에는 항상 0 (Gemini는 명시적 캐시 API 미지원).
+    # cache_read_tokens: 캐시 적중분 (재사용된 입력 토큰, 비용 multiplier 0.10×).
+    # cache_creation_tokens: 캐시 쓰기분 (첫 호출 또는 TTL 만료 후 재쓰기, multiplier 2.00×).
+    # Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. 정적 prefix가 4096 미만이면
+    # cache_control 마커는 silently ignored되어 두 필드 모두 0으로 떨어짐.
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
 class TurnCompletePayload(BaseModel):
     turn_id: int
@@ -3289,3 +3364,5 @@ Branch 실패 케이스 (v0.2.0 신규):
 | 2026-05-20 | 0.2.2 | §6.2 헤더의 보조 2종을 3종으로 수정.
 | 2026-05-22 | 0.2.3 | **§11.6 Repository 인터페이스 정합화** (9단계-A compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>**TurnsRepository에 `copy_across_db` 시그니처 추가**:<br>- 크로스-DB 복사 (부모 SQLite → 새 SQLite, 분기용)<br>- target_session.commit()은 호출자 책임<br>- 기존 `copy_until`은 동일 DB 내 복사로 주석 명확화<br>**MemoryRepository 전체 시그니처 신규 추가**:<br>- 기존 미명세 영역. 실구현(`backend/vnrps/db/repositories/memory_repo.py`) 정합화<br>- public 메서드 7종: `list_entries`, `get_detail`, `edit`, `add`, `delete_entries`, `copy_all`, `copy_across_db`<br>- `copy_across_db`는 short_term / long_term / relations / goals 4계층 전체 크로스-DB 복사<br>**배경**: 9단계-A Branch 엔드포인트 구현 중 backend-agent가 `_session` 직접 접근으로 우회 → CLAUDE.md Forbidden 5 경계 위반 가능성 → db-agent에게 `copy_across_db` 인터페이스 추가 디스패치 → backend-agent 리팩토링 → 본 SoT 정합화 패치<br>**비기능 패치**: 본문 결정·구조 변경 없음. Repository 시그니처 정합화만
 | 2026-05-22 | 0.2.4 | **ARCHITECTURE v0.2.10 Gemma 트리거 명세화 동기 반영**:<br>**§5.8.2 `scope` enum 갱신**:<br>- 구 `"single_turn"` 폐기 → `"scene"` 통일 (씬 종료 시 자동 복귀, ARCHITECTURE §3.4.1 정의 정합)<br>- 5턴 임계 또는 `[TIME_ADVANCE: day]` 중 먼저 발생 시점에 원래 provider 복귀<br>**§6.3.7 `memory_updated` trigger enum 재정의**:<br>- 구 `"scene_end_meta_tag"` 폐기 → `"turn_window_threshold"` (5턴 임계) / `"time_advance_day"` (\[TIME_ADVANCE: day\] 감지)로 분기<br>- 구 `"periodic"` 폐기 (5턴 임계가 의미 포괄)<br>- 9-A 추가 `"turn_edit"` / `"turn_delete"` 유지<br>- `§11.3 MemoryUpdatedPayload` Literal 동기 갱신<br>**§7.5 Ollama 호출 시점 명세화**:<br>- "씬 종료 메타 태그" 표현 폐기 → 트리거 2종(5턴 임계 OR `[TIME_ADVANCE: day]`) 분기 명시<br>- 비동기 호출, 사용자 체감 0 유지<br>**§11.5 ORM 모델 `summary` JSON 필드 구조 명시**:<br>- `Text` 컬럼 내부에 `slot_type: "turn_window" \| "daily_summary"` 등 JSON 구조 박음<br>- 스키마 변경 0건 (Forbidden 5 회피)<br>**§11.4 DebugConfig 명시 정의**:<br>- 기존 "(동일 패턴)" 주석으로 처리되던 부분에 4 필드 명시: `enabled`, `log_prompts`, `log_token_usage`, `expose_max_tokens` (UI_SPEC §6.10 SettingsPanel + §6.11 DebugConsole 정합)<br>**참조 ARCHITECTURE 버전**: v0.2.3 → v0.2.10<br>**비기능 패치**: 본문 결정 추가(트리거·scope·메타태그 결박은 ARCHITECTURE에서, 본 문서는 API 표면 정합). 백엔드/프론트엔드 코드 정합은 다음 단계에서 후속 작업 필요(`schemas/sse.py`, `useSceneStream.ts`의 trigger Literal 동기) |
+| 2026-05-23 | 0.2.12 | **11단계-B Claude Adapter 프롬프트 캐싱 적용**:<br>**§7.1 Claude Opus API**:<br>- `system` 파라미터가 단일 문자열 외에 content block 배열도 수용함을 명시<br>- 정적 prefix 마지막 블록에 `cache_control: {"type":"ephemeral","ttl":"1h"}` 부착 (1시간 TTL 캐시)<br>- Opus 4.7 최소 캐시 블록 크기 4096 tokens, 미만이면 silently ignored<br>- 비용 multiplier: cache write 2.00×, cache read 0.10×<br>- 캐시 무효화 케이스 4종 명시 (PERSONA.md 본문 수정, 정적 prefix 구성·순서 변경, 1시간 자리 비움)<br>**§8.1 시스템 프롬프트 조립 — 캐시 단위 분류 표 추가**:<br>- 정적 prefix: [1] NSFW + Hard Limits, [2] Persona + 출력 규칙, [3] Output Order<br>- 동적 suffix: [4] Relations/Goals, [5] Worldbuilding\*, [6] Long-term, [7] Short-term, [8] User Note, [9] Time Meta<br>- [5] Worldbuilding은 정적이지만 SoT 순서 위배 회피 위해 동적 suffix에 배치 (Phase 2 재검토 가능)<br>**§6.3.8 token_usage 페이로드 + §11.3 TokenUsagePayload pydantic**:<br>- `cache_read_tokens: int = 0` 신규 (캐시 적중분, multiplier 0.10×)<br>- `cache_creation_tokens: int = 0` 신규 (캐시 쓰기분, multiplier 2.00×)<br>- 기존 `breakdown` 필드 유지 (Forbidden 9 회피 — SSE 17종 외 신규 이벤트 추가 없음, 기존 페이로드 확장만)<br>- Gemini 호출 시 두 필드 모두 0 (Gemini는 명시적 캐시 API 미지원)<br>- §5.1.3 token_usage 예제 갱신<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그 신설 없음. 기존 페이로드 옵션 필드 2종 추가만. 코드 영역(`backend/vnrps/llm/claude_adapter.py`, `main_adapter.py`, `orchestrator.py`, `schemas/sse.py`) 동시 갱신. |
+| 2026-05-23 | 0.2.13 | **Output Order 동적 suffix 이동** (11-B 후속, 사용자 결정 옵션 B):<br>**§7.1 캐시 무효화 케이스 정리**:<br>- 구 4종 → 3종으로 축소 (PERSONA.md 본문 수정 / 정적 prefix 구성 변경 / 1시간 자리 비움)<br>- "image/suggestions 토글 변화" 케이스는 Output Order 동적 이동으로 해소<br>**§8.1 캐시 단위 분류 표 갱신**:<br>- 정적 prefix: [1] Persona 통합 블록만 (NSFW + Hard Limits + 라나 페르소나 + 메타 태그 가이드)<br>- 동적 suffix: [4] Relations/Goals → [5] Worldbuilding → [6] Long-term → [7] Short-term → [8] User Note → [9] Time Meta → **[10] Output Order** (응답 직전)<br>**§7.1 호출 예제 갱신**: system 배열에서 Output Order를 마지막으로 이동, cache_control 마커는 [1] Persona에 부착<br>**변경 사유**: 사용자 실사용 패턴 — image/suggestions 토글 변화 빈도가 매 턴 가능 (NSFW 진입 시 image OFF, 빠른 페이싱 시 image OFF, 추천답변 직접 타이핑 시 suggestions OFF 등). 토글 변화 시 캐시 무효화 회피 + UX 자유 보장.<br>**부가 효과**: LLM "방금 본 지시" 효과로 출력 형식 준수도 향상 가능 (Output Order가 응답 직전 노출).<br>**비기능 패치**: 코드 영역(`orchestrator.py` build_static/build_dynamic 시그니처 + Output Order 이동, `regen/manager.py` 호출부 동기, `claude_adapter.py` docstring 무효화 케이스 정리) 동시 갱신. 정적 prefix [1] Persona 통합 블록만으로 4096 tokens 초과 보장 (PERSONA.md 전문). |

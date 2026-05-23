@@ -87,6 +87,9 @@ export interface TokenUsagePayload {
     user_input: number;
     response: number;
   };
+  // v0.2.12 (11단계-B): Claude 프롬프트 캐싱 적중 통계. Gemini 호출 시 항상 0.
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
 }
 
 export interface TurnCompletePayload {

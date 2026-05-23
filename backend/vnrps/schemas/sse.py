@@ -79,6 +79,12 @@ class TokenUsagePayload(BaseModel):
     model: str
     cost_usd: float
     breakdown: Optional[dict] = None
+    # v0.2.12 (11단계-B): Claude 프롬프트 캐싱 적중 통계.
+    # Gemini 호출 시에는 항상 0 (Gemini는 명시적 캐시 API 미지원).
+    # cache_read_tokens: 캐시 적중분 (재사용된 입력 토큰).
+    # cache_creation_tokens: 캐시 쓰기분 (첫 호출 또는 캐시 만료 후 쓰기).
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
 
 
 class TurnCompletePayload(BaseModel):

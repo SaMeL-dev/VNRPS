@@ -18,10 +18,12 @@ import time
 from datetime import datetime, timezone
 
 from vnrps.image.comfyui_adapter import ComfyUIAdapter
+from vnrps.llm.claude_adapter import attach_cache_control_to_last
 from vnrps.llm.main_adapter import LLMAdapter
 from vnrps.llm.refusal import check_refusal
 from vnrps.memory.manager import MemoryManager
 from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
+from vnrps.story.loader import StoryLoader
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
     ErrorPayload,
@@ -35,8 +37,106 @@ from vnrps.schemas.sse import (
     RefusalDetectedPayload,
 )
 from vnrps.sse.emitter import SSEEmitter
-from vnrps.story.loader import StoryLoader
 from vnrps.tts.dispatcher import TTSDispatcher
+
+
+# ── 시스템 프롬프트 빌더 (모듈 레벨, Orchestrator + RegenManager 공유) ──
+#
+# 11단계-B 후속 (v0.2.12): 캐시 일관성 보장을 위해 정적/동적 분리 빌더를
+# 모듈 레벨 함수로 추출. Orchestrator와 RegenManager가 동일 함수를 호출하면
+# 정적 prefix 본문이 글자 단위로 100% 동일하여 Claude cache_control 키가 일치
+# → 캐시 적중 가능. 한 글자라도 다르면 새 캐시 키가 발생하여 적중 실패.
+#
+# Read-only 의존성만 받는다 (story_loader는 load_persona / load_worldbuilding 호출,
+# 부수효과 없음).
+
+def build_static_prefix_blocks(
+    story_loader: StoryLoader,
+    story_id: str,
+) -> list[dict]:
+    """정적 prefix content block 배열. 캐시 적중 대상 (SoT §8.1, v0.2.13).
+
+    단일 블록 반환: [1] Persona (NSFW + Hard Limits + 라나 페르소나 + 메타 태그 가이드 통합).
+
+    Output Order는 v0.2.13에서 동적 suffix로 이동 (사용자 결정 옵션 B). image/suggestions
+    토글 변화 시 캐시 무효화 회피 + LLM "방금 본 지시" 효과로 출력 형식 준수도 향상.
+
+    Claude Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. PERSONA.md 전문 + 메타 태그 가이드는
+    일반적으로 4096 토큰을 충분히 상회. claude_adapter._warn_if_cache_underflow가 매 호출
+    자동 점검 → 4096 미달 시 logger.warning.
+    """
+    blocks: list[dict] = []
+
+    # [1] Persona (SoT §8.1의 [1] NSFW + [2] Persona + 메타 태그 가이드 통합 블록).
+    persona = story_loader.load_persona(story_id)
+    persona_text = f"[1] Persona\n{persona}" if persona else "[1] Persona\n(페르소나 로드 예정)"
+    blocks.append({"type": "text", "text": persona_text})
+
+    return blocks
+
+
+def build_dynamic_suffix_blocks(
+    story_loader: StoryLoader,
+    story_id: str,
+    memory_ctx: dict,
+    current_turn_id: int,
+    image_enabled: bool,
+    suggestions_enabled: bool,
+) -> list[dict]:
+    """동적 suffix content block 배열. 매 턴 변동, cache 마커 X (SoT §8.1, v0.2.13).
+
+    순서: [4] Relations/Goals → [5] Worldbuilding → [6] Long-term →
+    [7] Short-term → [8] User Note → [9] Time Meta → [10] Output Order.
+
+    v0.2.13: Output Order가 정적 prefix → 동적 suffix 마지막으로 이동 (사용자 결정 옵션 B).
+    LLM "방금 본 지시" 효과로 출력 형식 준수도 향상 부가 효과.
+    """
+    blocks: list[dict] = []
+
+    # [4] Relations / Goals
+    relations = memory_ctx.get("relations", [])
+    goals = memory_ctx.get("goals", [])
+    blocks.append({"type": "text", "text": f"[4] Relations / Goals\n{relations}\n{goals}"})
+
+    # [5] 세계관 (정적이지만 SoT §8.1 순서상 동적 영역에 위치)
+    # NOTE: Phase 2에서 SoT 순서 재검토 시 정적 prefix로 이동 가능
+    worldbuilding = story_loader.load_worldbuilding(story_id)
+    if worldbuilding:
+        blocks.append({"type": "text", "text": f"[5] Worldbuilding\n{worldbuilding}"})
+
+    # [6] Long-term 검색 결과
+    long_term = memory_ctx.get("long_term", [])
+    if long_term:
+        lt_text = "\n".join(
+            f"[과거 사건] {e.get('title', '')}: {e.get('summary', '')}"
+            for e in long_term
+        )
+        blocks.append({"type": "text", "text": f"[6] Long-term Memory\n{lt_text}"})
+
+    # [7] Short-term Memory (slot_type별 turn_window + daily_summary, v0.2.10)
+    short_term = memory_ctx.get("short_term", [])
+    if short_term:
+        st_text = "\n".join(
+            f"[직전 씬] {e.get('title', '')}: {e.get('summary', '')}"
+            for e in short_term
+        )
+        blocks.append({"type": "text", "text": f"[7] Short-term Memory\n{st_text}"})
+
+    # [8] User Note
+    blocks.append({"type": "text", "text": "[8] User Note\n(유저 노트 로드 예정)"})
+
+    # [9] Time Meta
+    blocks.append({"type": "text", "text": f"[9] Time Meta\n현재 글로벌 턴 ID: {current_turn_id}"})
+
+    # [10] Output Order (강력 통제, v0.2.13에서 정적 → 동적 이동).
+    # 응답 직전 노출하여 LLM "방금 본 지시" 효과 + image/suggestions 토글 변화 시 캐시 무효화 회피.
+    output_order = "[10] Output Order\n"
+    output_order += "1. First: [CREATE_IMG: ...]\n" if image_enabled else ""
+    output_order += "2. Then: Full scene response (narration + dialogue) — write with FULL natural length\n"
+    output_order += "3. Last: [SUGGESTIONS: ...]" if suggestions_enabled else ""
+    blocks.append({"type": "text", "text": output_order})
+
+    return blocks
 
 
 class Orchestrator:
@@ -110,13 +210,25 @@ class Orchestrator:
         )
 
         # ── 5. 시스템 프롬프트 9단계 조립 (§8) ──
-        system_prompt = self._build_system_prompt(
+        # 11단계-B (v0.2.12): 정적 prefix + 동적 suffix를 분리한 content block 배열.
+        # Claude 호출 시 정적 prefix 마지막 블록에 cache_control: ephemeral 1h 부착
+        # → 캐시 적중 시 입력 비용 최대 90% 절감 (Anthropic 공식 docs).
+        # Gemini는 main_adapter._blocks_to_string으로 단일 문자열 변환됨.
+        static_blocks = build_static_prefix_blocks(
+            story_loader=self._story,
+            story_id=story_id,
+        )
+        dynamic_blocks = build_dynamic_suffix_blocks(
+            story_loader=self._story,
             story_id=story_id,
             memory_ctx=memory_ctx,
+            current_turn_id=new_turn_id,
             image_enabled=image_enabled,
             suggestions_enabled=suggestions_enabled,
-            current_turn_id=new_turn_id,
         )
+        # 정적 prefix 마지막 블록에 cache_control 마커 부착 (deepcopy 반환)
+        cached_prefix = attach_cache_control_to_last(static_blocks)
+        system_blocks: list[dict] = cached_prefix + dynamic_blocks
 
         messages = self._build_messages(working_context, user_input)
 
@@ -131,7 +243,7 @@ class Orchestrator:
             chunk_index = 0
 
             async for chunk_text in self._llm.stream_response(
-                system_prompt=system_prompt,
+                system_prompt=system_blocks,
                 messages=messages,
                 provider=active_provider,
                 temperature=self._settings.llm.claude.temperature
@@ -252,6 +364,8 @@ class Orchestrator:
         )
 
         # ── 13. token_usage (debug 모드만) ──
+        # 11단계-B (v0.2.12): cache_read_tokens / cache_creation_tokens 추가.
+        # Gemini 호출 시에는 cache_* 키가 last_usage에 없으므로 .get(default=0) 안전.
         if debug_enabled:
             usage = self._llm.last_usage or {}
             await emitter.emit_token_usage(
@@ -262,6 +376,8 @@ class Orchestrator:
                     if active_provider == "claude"
                     else self._settings.llm.gemini.model,
                     cost_usd=0.0,
+                    cache_read_tokens=usage.get("cache_read_tokens", 0),
+                    cache_creation_tokens=usage.get("cache_creation_tokens", 0),
                 )
             )
 
@@ -277,70 +393,11 @@ class Orchestrator:
         )
 
     # ── 시스템 프롬프트 조립 (§8.1) ──
-
-    def _build_system_prompt(
-        self,
-        story_id: str,
-        memory_ctx: dict,
-        image_enabled: bool,
-        suggestions_enabled: bool,
-        current_turn_id: int,
-    ) -> str:
-        """9단계 시스템 프롬프트 조립. 7단계에서 페르소나 로드 연결 예정."""
-        sections: list[str] = []
-
-        # [1] NSFW 컨텍스트 + Hard Limits (stub)
-        sections.append("[1] NSFW Context + Hard Limits\n(페르소나 헤더에서 로드 예정)")
-
-        # [2] 라나 페르소나 본문 (stub)
-        persona = self._story.load_persona(story_id)
-        if persona:
-            sections.append(f"[2] Persona\n{persona}")
-        else:
-            sections.append("[2] Persona\n(페르소나 로드 예정)")
-
-        # [3] Output Order
-        output_order = "[3] Output Order\n"
-        output_order += "1. First: [CREATE_IMG: ...]\n" if image_enabled else ""
-        output_order += "2. Then: Full scene response (narration + dialogue)\n"
-        output_order += "3. Last: [SUGGESTIONS: ...]" if suggestions_enabled else ""
-        sections.append(output_order)
-
-        # [4] Relations / Goals
-        relations = memory_ctx.get("relations", [])
-        goals = memory_ctx.get("goals", [])
-        sections.append(f"[4] Relations / Goals\n{relations}\n{goals}")
-
-        # [5] 세계관
-        worldbuilding = self._story.load_worldbuilding(story_id)
-        if worldbuilding:
-            sections.append(f"[5] Worldbuilding\n{worldbuilding}")
-
-        # [6] Long-term 검색 결과
-        long_term = memory_ctx.get("long_term", [])
-        if long_term:
-            lt_text = "\n".join(
-                f"[과거 사건] {e.get('title', '')}: {e.get('summary', '')}"
-                for e in long_term
-            )
-            sections.append(f"[6] Long-term Memory\n{lt_text}")
-
-        # [7] Short-term Memory
-        short_term = memory_ctx.get("short_term", [])
-        if short_term:
-            st_text = "\n".join(
-                f"[직전 씬] {e.get('title', '')}: {e.get('summary', '')}"
-                for e in short_term
-            )
-            sections.append(f"[7] Short-term Memory\n{st_text}")
-
-        # [8] 유저 노트 (stub)
-        sections.append("[8] User Note\n(유저 노트 로드 예정)")
-
-        # [9] 시간축 메타
-        sections.append(f"[9] Time Meta\n현재 글로벌 턴 ID: {current_turn_id}")
-
-        return "\n\n---\n\n".join(sections)
+    #
+    # 11단계-B 후속 (v0.2.12): 정적/동적 분리 빌더는 모듈 레벨 함수
+    # `build_static_prefix_blocks` / `build_dynamic_suffix_blocks`로 이동.
+    # Orchestrator + RegenManager가 동일 빌더를 공유하여 캐시 일관성 보장.
+    # 자세한 SoT §8.1 구성·캐시 정책은 모듈 docstring 및 빌더 함수 docstring 참조.
 
     def _build_messages(
         self, working_context: list[dict], user_input: str

@@ -16,9 +16,14 @@ from datetime import datetime, timezone
 
 from vnrps.db.repositories.regen_repo import RegenRepository
 from vnrps.db.repositories.turns_repo import TurnsRepository
+from vnrps.llm.claude_adapter import attach_cache_control_to_last
 from vnrps.llm.main_adapter import LLMAdapter
 from vnrps.llm.refusal import check_refusal
 from vnrps.image.comfyui_adapter import ComfyUIAdapter
+from vnrps.orchestrator import (
+    build_dynamic_suffix_blocks,
+    build_static_prefix_blocks,
+)
 from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
@@ -168,14 +173,25 @@ class RegenManager:
             working_context, last_turn["user_input"]
         )
 
-        # ── 5. 시스템 프롬프트 조립 ──
-        system_prompt = self._build_system_prompt(
+        # ── 5. 시스템 프롬프트 조립 (11단계-B 후속, 캐싱 적용) ──
+        # Orchestrator와 동일한 모듈 함수 사용 → 정적 prefix 본문 100% 동일성 보장.
+        # 메인 턴 직후 Regen 호출 시 TTL 1h 내 캐시 적중 가능 (cache_read_tokens 측정).
+        # Gemini는 main_adapter._blocks_to_string으로 단일 문자열 변환됨.
+        static_blocks = build_static_prefix_blocks(
+            story_loader=self._story,
+            story_id=story_id,
+        )
+        dynamic_blocks = build_dynamic_suffix_blocks(
+            story_loader=self._story,
             story_id=story_id,
             memory_ctx=memory_ctx,
+            current_turn_id=current_turn_id,
             image_enabled=image_enabled,
             suggestions_enabled=suggestions_enabled,
-            current_turn_id=current_turn_id,
         )
+        # 정적 prefix 마지막 블록에 cache_control 마커 부착 (deepcopy 반환)
+        cached_prefix = attach_cache_control_to_last(static_blocks)
+        system_blocks: list[dict] = cached_prefix + dynamic_blocks
 
         # ── 6. LLM 재호출 + text_chunk 수집 ──
         full_response = ""
@@ -188,7 +204,7 @@ class RegenManager:
             chunk_index = 0
 
             async for chunk_text in self._llm.stream_response(
-                system_prompt=system_prompt,
+                system_prompt=system_blocks,
                 messages=messages,
                 provider=active_provider,
                 temperature=(
@@ -332,59 +348,10 @@ class RegenManager:
             messages.append({"role": "user", "content": last_user_input})
         return messages
 
-    def _build_system_prompt(
-        self,
-        story_id: str,
-        memory_ctx: dict,
-        image_enabled: bool,
-        suggestions_enabled: bool,
-        current_turn_id: int,
-    ) -> str:
-        """Orchestrator와 동일한 시스템 프롬프트 조립 로직."""
-        sections: list[str] = []
-
-        sections.append("[1] NSFW Context + Hard Limits\n(페르소나 헤더에서 로드 예정)")
-
-        persona = self._story.load_persona(story_id)
-        if persona:
-            sections.append(f"[2] Persona\n{persona}")
-        else:
-            sections.append("[2] Persona\n(페르소나 로드 예정)")
-
-        output_order = "[3] Output Order\n"
-        output_order += "1. First: [CREATE_IMG: ...]\n" if image_enabled else ""
-        output_order += "2. Then: Full scene response (narration + dialogue)\n"
-        output_order += "3. Last: [SUGGESTIONS: ...]" if suggestions_enabled else ""
-        sections.append(output_order)
-
-        relations = memory_ctx.get("relations", [])
-        goals = memory_ctx.get("goals", [])
-        sections.append(f"[4] Relations / Goals\n{relations}\n{goals}")
-
-        worldbuilding = self._story.load_worldbuilding(story_id)
-        if worldbuilding:
-            sections.append(f"[5] Worldbuilding\n{worldbuilding}")
-
-        long_term = memory_ctx.get("long_term", [])
-        if long_term:
-            lt_text = "\n".join(
-                f"[과거 사건] {e.get('title', '')}: {e.get('summary', '')}"
-                for e in long_term
-            )
-            sections.append(f"[6] Long-term Memory\n{lt_text}")
-
-        short_term = memory_ctx.get("short_term", [])
-        if short_term:
-            st_text = "\n".join(
-                f"[직전 씬] {e.get('title', '')}: {e.get('summary', '')}"
-                for e in short_term
-            )
-            sections.append(f"[7] Short-term Memory\n{st_text}")
-
-        sections.append("[8] User Note\n(유저 노트 로드 예정)")
-        sections.append(f"[9] Time Meta\n현재 글로벌 턴 ID: {current_turn_id}")
-
-        return "\n\n---\n\n".join(sections)
+    # ── 시스템 프롬프트 조립 ──
+    # 11단계-B 후속 (v0.2.12): 정적/동적 빌더는 orchestrator 모듈의 모듈 레벨 함수
+    # `build_static_prefix_blocks` / `build_dynamic_suffix_blocks` 호출.
+    # Orchestrator와 동일 함수를 공유하여 Claude 프롬프트 캐싱 일관성을 보장한다.
 
     async def _generate_and_emit_image(
         self,
