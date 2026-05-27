@@ -30,7 +30,9 @@ export default function TextStreamer({
   immediate = false,
   onComplete,
 }: TextStreamerProps) {
-  const [displayedChars, setDisplayedChars] = useState(0);
+  const [displayedChars, setDisplayedChars] = useState(() =>
+    immediate ? text.length : 0
+  );
   const [isTyping, setIsTyping] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const onCompleteRef = useRef(onComplete);

@@ -13,7 +13,14 @@ export default defineConfig({
   ],
   server: {
     proxy: {
-      "/api": "http://127.0.0.1:8000",
+      "/scene": "http://127.0.0.1:8000",
+      "/turn": "http://127.0.0.1:8000",
+      "/memory": "http://127.0.0.1:8000",
+      "/llm": "http://127.0.0.1:8000",
+      "/sessions": "http://127.0.0.1:8000",
+      "/stories": "http://127.0.0.1:8000",
+      "/settings": "http://127.0.0.1:8000",
+      "/health": "http://127.0.0.1:8000",
     },
   },
 });

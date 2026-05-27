@@ -133,7 +133,7 @@ class ClaudeAdapter:
         ) as stream:
             async for text in stream.text_stream:
                 yield text
-            final = stream.get_final_message()
+            final = await stream.get_final_message()
             usage = final.usage
             self.last_usage = {
                 "input_tokens": getattr(usage, "input_tokens", 0) or 0,

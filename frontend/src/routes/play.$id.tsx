@@ -88,8 +88,6 @@ import type {
 
 // ---- 타입 ----
 
-type ChunkType = "narration" | "character";
-
 interface TurnImageEntry {
   url: string;
   placeholderIndex: number;
@@ -104,8 +102,6 @@ interface TurnEntry {
   suggestions: string[];
   isStreaming: boolean;
   audioDuration?: number;
-  /** 현재 텍스트 타입 (스트리밍 도중 분류용) */
-  currentChunkType?: ChunkType;
 }
 
 // 삭제 다이얼로그 상태
@@ -170,19 +166,6 @@ interface SceneStateResponse {
       created_at: string;
     }>;
   };
-}
-
-// ---- 유틸: ChunkType 추론 ----
-
-function inferChunkType(text: string): ChunkType {
-  const trimmed = text.trimStart();
-  if (trimmed.startsWith("*") || trimmed.startsWith("（") || trimmed.startsWith("(")) {
-    return "narration";
-  }
-  if (trimmed.startsWith('"') || trimmed.startsWith("“") || trimmed.startsWith("「")) {
-    return "character";
-  }
-  return "narration";
 }
 
 // ---- 메인 컴포넌트 ----
@@ -303,7 +286,6 @@ export default function Play() {
         images: [],
         suggestions: [],
         isStreaming: true,
-        currentChunkType: "character",
       },
     ]);
   }, []);
@@ -321,15 +303,7 @@ export default function Play() {
     setTurns((prev) =>
       prev.map((t) => {
         if (t.turnId !== turnId) return t;
-        const newText = t.text + payload.text;
-        const chunkType =
-          t.text === "" ? inferChunkType(payload.text) : t.currentChunkType ?? "character";
-        return {
-          ...t,
-          text: newText,
-          role: chunkType === "narration" ? "narration" : "character",
-          currentChunkType: chunkType,
-        };
+        return { ...t, text: t.text + payload.text };
       })
     );
   }, [regen]);
@@ -342,18 +316,15 @@ export default function Play() {
       // Regen 컨텍스트 오디오는 선택 후 재호출 정책 (UI_SPEC §7.2)
       if (payload.candidate_id !== null) return;
 
-      const currentTurn = turns.find((t) => t.turnId === turnId);
-      const chunkType = currentTurn?.currentChunkType ?? "character";
-
       void audioQueue.enqueue({
         audio_b64: payload.audio_b64,
         index: payload.index,
         turnId,
-        chunkType,
+        chunkType: "character",
         duration_ms: payload.duration_ms,
       });
     },
-    [audioQueue, turns]
+    [audioQueue]
   );
 
   const handleSceneImage = useCallback(
@@ -667,11 +638,10 @@ export default function Play() {
         });
 
         if (data.last_text) {
-          const chunkType = inferChunkType(data.last_text);
           setTurns([
             {
               turnId: data.current_turn_id,
-              role: chunkType === "narration" ? "narration" : "character",
+              role: "character",
               text: data.last_text,
               images: data.last_image_url
                 ? [{ url: data.last_image_url, placeholderIndex: 0, arrivedAfterComplete: false }]
@@ -1495,7 +1465,7 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
             }))}
           />
         )}
-        <p className="text-[15px] leading-[1.8] text-[#3e3e3e] italic px-2">
+        <p className="text-[15px] leading-[1.8] text-[#3e3e3e] italic px-2 whitespace-pre-line">
           <TextStreamer
             text={turn.text}
             speaking={audioPlaying}
@@ -1532,7 +1502,7 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
           </button>
         </div>
 
-        <p className="text-[15px] leading-relaxed text-[#000000]">
+        <p className="text-[15px] leading-relaxed text-[#000000] whitespace-pre-line">
           <TextStreamer
             text={turn.text}
             speaking={audioPlaying}

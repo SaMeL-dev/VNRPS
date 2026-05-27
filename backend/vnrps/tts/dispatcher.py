@@ -35,7 +35,8 @@ def prepare_tts_text(raw_text: str, voice_mode: str) -> str:
     if voice_mode == "dialogue_only":
         cleaned = _NARRATION_PATTERN.sub("", raw_text)
         return re.sub(r"\s+", " ", cleaned).strip()
-    return raw_text
+    # full 모드: * 마커 제거 (GPT-SoVITS cut1 문장 분할 방해 방지)
+    return raw_text.replace("*", "")
 
 
 class TTSDispatcher:
