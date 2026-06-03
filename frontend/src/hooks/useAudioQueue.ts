@@ -52,6 +52,8 @@ export function useAudioQueue(voiceMode: VoiceMode): AudioQueueReturn {
   const playingRef = useRef(false);
   // 캐시: turnId → AudioBuffer[]
   const cacheRef = useRef<Map<number, AudioBuffer[]>>(new Map());
+  // enqueue 직렬화 lock: 동시 디코딩으로 인한 push 순서 역전 방지
+  const enqueueLockRef = useRef<Promise<void>>(Promise.resolve());
 
   // AudioContext 지연 초기화 (첫 사용자 인터랙션 후)
   const getAudioContext = useCallback((): AudioContext => {
@@ -105,8 +107,9 @@ export function useAudioQueue(voiceMode: VoiceMode): AudioQueueReturn {
   }, [getAudioContext]);
 
   // fragment 큐에 추가 (VoiceMode 필터링 포함)
+  // enqueueLockRef chain으로 직렬화 — 두 fragment가 동시에 도착해도 push 순서가 도착 순서와 일치
   const enqueue = useCallback(
-    async ({
+    ({
       audio_b64,
       index,
       turnId,
@@ -118,31 +121,41 @@ export function useAudioQueue(voiceMode: VoiceMode): AudioQueueReturn {
       turnId: number;
       chunkType: ChunkType;
       duration_ms: number;
-    }) => {
+    }): Promise<void> => {
       // dialogue_only 모드에서 나레이션 fragment 건너뜀
       if (voiceMode === "dialogue_only" && chunkType === "narration") {
-        return;
+        return Promise.resolve();
       }
 
-      try {
-        const ctx = getAudioContext();
-        const arrayBuffer = base64ToArrayBuffer(audio_b64);
-        const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+      const doEnqueue = async () => {
+        try {
+          const ctx = getAudioContext();
+          const arrayBuffer = base64ToArrayBuffer(audio_b64);
+          const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
 
-        // 캐시 저장
-        const cached = cacheRef.current.get(turnId) ?? [];
-        cached[index] = audioBuffer;
-        cacheRef.current.set(turnId, cached);
+          // 캐시 저장
+          const cached = cacheRef.current.get(turnId) ?? [];
+          cached[index] = audioBuffer;
+          cacheRef.current.set(turnId, cached);
 
-        queueRef.current.push({ buffer: audioBuffer, turnId, index, chunkType });
+          queueRef.current.push({ buffer: audioBuffer, turnId, index, chunkType });
 
-        // 재생 중이 아니면 즉시 시작
-        if (!playingRef.current) {
-          playNext();
+          // 안전망: 같은 turnId 내 fragment가 index 순서대로 재생되도록 정렬
+          // lock으로 이미 직렬화되어 있으나 future-proof 보강
+          queueRef.current.sort((a, b) => a.turnId - b.turnId || a.index - b.index);
+
+          // 재생 중이 아니면 즉시 시작
+          if (!playingRef.current) {
+            playNext();
+          }
+        } catch (err) {
+          console.warn("[useAudioQueue] 오디오 디코딩 실패:", err);
         }
-      } catch (err) {
-        console.warn("[useAudioQueue] 오디오 디코딩 실패:", err);
-      }
+      };
+
+      // 이전 enqueue 완료 후 순서대로 실행 (race 방지)
+      enqueueLockRef.current = enqueueLockRef.current.then(doEnqueue);
+      return enqueueLockRef.current;
     },
     [voiceMode, getAudioContext, playNext]
   );

@@ -14,8 +14,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import logging
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from vnrps.image.comfyui_adapter import ComfyUIAdapter
 from vnrps.llm.claude_adapter import attach_cache_control_to_last
@@ -38,6 +41,8 @@ from vnrps.schemas.sse import (
 )
 from vnrps.sse.emitter import SSEEmitter
 from vnrps.tts.dispatcher import TTSDispatcher
+
+logger = logging.getLogger(__name__)
 
 
 # ── 시스템 프롬프트 빌더 (모듈 레벨, Orchestrator + RegenManager 공유) ──
@@ -69,6 +74,10 @@ def build_static_prefix_blocks(
 
     # [1] Persona (SoT §8.1의 [1] NSFW + [2] Persona + 메타 태그 가이드 통합 블록).
     persona = story_loader.load_persona(story_id)
+    if not persona:
+        logger.warning("persona 본문 비어있음 — fallback 사용 (story_id=%s)", story_id)
+    else:
+        logger.debug("persona loaded: %d chars (story_id=%s)", len(persona), story_id)
     persona_text = f"[1] Persona\n{persona}" if persona else "[1] Persona\n(페르소나 로드 예정)"
     blocks.append({"type": "text", "text": persona_text})
 
@@ -306,6 +315,8 @@ class Orchestrator:
             for prompt in parsed.create_img_prompts:
                 task = asyncio.create_task(self._generate_and_emit_image(
                     emitter, prompt, new_turn_id, session_id,
+                    story_id=story_id,
+                    user_id=user_id,
                     placeholder_index=parsed.create_img_prompts.index(prompt),
                 ))
                 image_tasks.append(task)
@@ -420,10 +431,29 @@ class Orchestrator:
         prompt: str,
         turn_id: int,
         session_id: str,
+        story_id: str,
+        user_id: str,
         placeholder_index: int = 0,
     ) -> None:
         try:
             result = await self._image.generate(prompt)
+
+            # ── 디스크 저장 (3-3a-1): GET /scene/image/{turn_id} 404 + 새로고침 복원용 ──
+            # 경로 패턴은 backend/vnrps/api/turn.py:_resolve_scene_cache와 동일.
+            # 저장 실패는 SSE emit을 막지 않음 (b64는 이미 전달 예정).
+            try:
+                db_path = Path(
+                    self._settings.db.sqlite_path_template.format(
+                        story=story_id, user=user_id, session=session_id
+                    )
+                )
+                scene_cache_dir = db_path.parent / "scene_cache"
+                scene_cache_dir.mkdir(parents=True, exist_ok=True)
+                image_path = scene_cache_dir / f"{turn_id}.png"
+                image_path.write_bytes(base64.b64decode(result.image_b64))
+            except Exception as save_exc:
+                logger.warning("scene image save failed: %s", save_exc)
+
             await emitter.emit_scene_image(
                 SceneImagePayload(
                     image_b64=result.image_b64,

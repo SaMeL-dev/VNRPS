@@ -54,3 +54,7 @@ dist/
 
 # TanStack Router 자동 생성물 (플러그인이 빌드 시 생성, 수동 편집 금지)
 **/routeTree.gen.ts
+
+# 통합 실행 프로그램
+start-vnrps.bat
+start-vnrps.ps1

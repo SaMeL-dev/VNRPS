@@ -1,8 +1,8 @@
 # VNRPS UI Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.3 (Gemma 트리거 명세 동기 반영 — §6.11 Memory 탭 slot_type 표시 + §6.12 LLMSwitcher 라벨 정확화)
-> **Last Updated:** 2026-05-22
+> **Version:** 0.1.4 (QA 3차 정합화 — §6.5 AudioQueue 듣기/중지 토글 시각 표현 명세 갱신)
+> **Last Updated:** 2026-06-03
 > **참조 문서:** `ARCHITECTURE.md` (§3.1, §4.13~4.15), `API_SPEC.md` (§5, §6), `DESIGN.md` (Portal Style Reference)
 > **베이스 자산:** `vnrps-template.zip` (사멜 직접 정리본, Lovable 생성)
 
@@ -842,9 +842,11 @@ type TextStreamerProps = {
 - `cache: Map<turnId, AudioBuffer[]>`
 
 **시각 표현 (character block 내부)**
-- 재생 중: pulsing 7-bar waveform (Portal Blue, animation delay 80ms staggered)
-- 일시정지: Pause 아이콘 + "재생 중" 라벨이 "듣기"로 복귀
-- 미재생: Volume2 아이콘 + "듣기" 라벨
+- 재생 인디케이터: pulsing 7-bar waveform (Portal Blue, animation delay 80ms staggered) — 재생 중일 때만 노출
+- 듣기/중지 토글 버튼 (TurnBlock 우상단):
+  - 재생 중: `Square` 아이콘 + "중지" 라벨. 클릭 시 `audioQueue.stop()` 호출 (큐 비우기 + 현재 sourceNode stop)
+  - 미재생: `Volume2` 아이콘 + "듣기" 라벨. 클릭 시 `audioQueue.replayTurn(turn_id)` 호출 (캐시된 buffer 재생)
+  - 일시정지 상태는 없음(stop만 존재). `audioQueue.stop()` 후 동일 턴 듣기 재클릭 시 `replayTurn`이 캐시에서 처음부터 재생
 
 **Voice mode 정책**
 - `full`: 나레이션 + 대사 모두 TTS 호출
@@ -1635,6 +1637,18 @@ Tailwind 기본 브레이크포인트 사용:
 **§7 SSE 이벤트 카운트 정정 (9-A compliance-agent 자동 수정)**
 - L1370 본문 "이벤트 16종" → "17종" (API_SPEC §6.2 정상 9 + Regen 2 + Branch 3 + 보조 3 = 17종 정합)
 - 비고: v0.1.1 변경 이력에 L1370 정정 항목이 기록되어 있었으나 본문은 미반영 상태였음. 본 패치에서 본문 정합화 완료
+
+### v0.1.4 (2026-06-03) — QA 3차 정합화
+
+**§6.5 AudioQueue 시각 표현 명세 갱신** (compliance-agent 자동 수정):
+- 구 명세 폐기: "일시정지: Pause 아이콘 + '재생 중' 라벨이 '듣기'로 복귀" — 구현·SoT 모두 일시정지 상태가 존재하지 않음
+- 신 명세 (TurnBlock 우상단 듣기/중지 토글 버튼):
+  - 재생 중: `Square` 아이콘 + "중지" 라벨. 클릭 시 `audioQueue.stop()` (큐 비우기 + 현재 sourceNode stop)
+  - 미재생: `Volume2` 아이콘 + "듣기" 라벨. 클릭 시 `audioQueue.replayTurn(turn_id)` (캐시된 buffer 재생)
+- 재생 인디케이터(pulsing 7-bar waveform)는 듣기/중지 토글 버튼과 별개 시각 요소로 분리 명시
+- 배경: QA 3차 라운드 3-2 (재생 도중 중지 UI 부재) 사용자 보고 → `useAudioQueue.stop()`은 이미 존재하지만 UI 미노출 → 듣기 버튼 토글화로 노출. SoT §6.4 ESC "음성 재생 중지" + §6.5 책임 "재생 중 다른 턴의 듣기 클릭 시 현재 재생 중지" 와 정합한 상태에서 라벨/아이콘만 SoT 명세 누락이었음
+
+**참조 API_SPEC 버전 갱신**: v0.2.13 → v0.2.14
 
 ### 향후 변경 예정 (Phase 1 후반 ~ Should-Have)
 

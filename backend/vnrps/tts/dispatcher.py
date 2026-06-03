@@ -2,6 +2,11 @@
 
 POST /tts → wav 바이너리 스트림 수신 → AudioFragment yield.
 연결 실패·5초 타임아웃 시 예외 발생 → Orchestrator가 text_only 폴백 처리.
+
+GPT-SoVITS streaming_mode=1 응답 형식:
+  1) 44바이트 WAV 헤더 (RIFF 마커 포함)
+  2) raw PCM 청크 (문장별 yield, RIFF 마커 없음)
+각 raw PCM 청크에 WAV 헤더를 부착하여 재생 가능한 AudioFragment로 분할.
 """
 
 from __future__ import annotations
@@ -9,6 +14,7 @@ from __future__ import annotations
 import base64
 import os
 import re
+import struct
 from dataclasses import dataclass
 from typing import AsyncIterator
 
@@ -18,6 +24,54 @@ _NARRATION_PATTERN = re.compile(r"\*(.*?)\*", re.DOTALL)
 
 _DEFAULT_REF_AUDIO = "C:/LocalAI/Voice-Train/kr__mutsukinewyear_battle_victory_2.ogg"
 _DEFAULT_PROMPT_TEXT = "우후후? 조금은 재미있었구? 뭐... 합격점이려나?"
+
+_WAV_HEADER_SIZE = 44
+# 32000 Hz * 1 channel * 2 bytes = 64000 bytes/sec ≈ 1초
+_CHUNK_THRESHOLD = 64000
+
+
+def _build_wav(
+    pcm_data: bytes,
+    sample_rate: int = 32000,
+    channels: int = 1,
+    sample_width: int = 2,
+) -> bytes:
+    """Raw PCM → 완전한 WAV 파일. 44바이트 RIFF 헤더 + PCM 데이터."""
+    data_size = len(pcm_data)
+    byte_rate = sample_rate * channels * sample_width
+    block_align = channels * sample_width
+    bits_per_sample = sample_width * 8
+
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,  # PCM format
+        channels,
+        sample_rate,
+        byte_rate,
+        block_align,
+        bits_per_sample,
+        b"data",
+        data_size,
+    )
+    return header + pcm_data
+
+
+def _pcm_duration_ms(
+    pcm_bytes: int,
+    sample_rate: int = 32000,
+    channels: int = 1,
+    sample_width: int = 2,
+) -> int:
+    """PCM 바이트 수 → 재생 시간(ms)."""
+    bytes_per_sec = sample_rate * channels * sample_width
+    if bytes_per_sec == 0:
+        return 0
+    return int(pcm_bytes * 1000 / bytes_per_sec)
 
 
 @dataclass(frozen=True)
@@ -35,13 +89,14 @@ def prepare_tts_text(raw_text: str, voice_mode: str) -> str:
     if voice_mode == "dialogue_only":
         cleaned = _NARRATION_PATTERN.sub("", raw_text)
         return re.sub(r"\s+", " ", cleaned).strip()
-    return raw_text
+    # full 모드: * 마커 제거 (GPT-SoVITS cut1 문장 분할 방해 방지)
+    return raw_text.replace("*", "")
 
 
 class TTSDispatcher:
     """GPT-SoVITS streaming_mode=1 호출.
 
-    POST /tts로 wav 스트림을 수신하고, RIFF 헤더 기준으로 fragment 분할.
+    POST /tts로 wav 스트림을 수신하고, PCM 크기 기준 fragment 분할.
     """
 
     def __init__(
@@ -84,29 +139,37 @@ class TTSDispatcher:
             async with client.stream("POST", f"{self._host}/tts", json=payload) as resp:
                 resp.raise_for_status()
                 buffer = b""
+                header_skipped = False
+
                 async for chunk in resp.aiter_bytes():
                     buffer += chunk
-                    while True:
-                        # RIFF 헤더가 여러 개면 개별 WAV fragment로 분할
-                        riff_pos = buffer.find(b"RIFF", 4)
-                        if riff_pos == -1:
-                            break
-                        fragment_data = buffer[:riff_pos]
-                        buffer = buffer[riff_pos:]
-                        if fragment_data:
-                            yield AudioFragment(
-                                audio_b64=base64.b64encode(fragment_data).decode(),
-                                index=idx,
-                                sentence="",
-                                duration_ms=0,
-                            )
-                            idx += 1
+
+                    if not header_skipped:
+                        if len(buffer) < _WAV_HEADER_SIZE:
+                            continue
+                        # WAV 헤더(44바이트) 건너뛰고 raw PCM만 유지
+                        buffer = buffer[_WAV_HEADER_SIZE:]
+                        header_skipped = True
+
+                    while len(buffer) >= _CHUNK_THRESHOLD:
+                        pcm_chunk = buffer[:_CHUNK_THRESHOLD]
+                        buffer = buffer[_CHUNK_THRESHOLD:]
+                        wav_data = _build_wav(pcm_chunk)
+                        yield AudioFragment(
+                            audio_b64=base64.b64encode(wav_data).decode(),
+                            index=idx,
+                            sentence="",
+                            duration_ms=_pcm_duration_ms(len(pcm_chunk)),
+                        )
+                        idx += 1
+
                 if buffer:
+                    wav_data = _build_wav(buffer)
                     yield AudioFragment(
-                        audio_b64=base64.b64encode(buffer).decode(),
+                        audio_b64=base64.b64encode(wav_data).decode(),
                         index=idx,
                         sentence="",
-                        duration_ms=0,
+                        duration_ms=_pcm_duration_ms(len(buffer)),
                     )
 
     async def health_check(self) -> dict:

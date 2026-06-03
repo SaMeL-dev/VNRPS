@@ -1,7 +1,7 @@
 """SummaryService — Gemma 4 E4B (Ollama) 씬 요약 — API_SPEC §7.5.
 
 Ollama POST /api/chat. 씬 종료 시 비동기 호출.
-thinking mode 비활성화 (요약 작업엔 불필요, latency 증가 원인).
+gemma는 reasoning 모델이 아니므로 think 필드 미사용.
 """
 
 from __future__ import annotations
@@ -71,7 +71,6 @@ class SummaryService:
                     ],
                     "format": "json",
                     "stream": False,
-                    "think": False,
                 },
             )
             resp.raise_for_status()
@@ -115,7 +114,6 @@ class SummaryService:
                     ],
                     "format": "json",
                     "stream": False,
-                    "think": False,
                 },
             )
             resp.raise_for_status()
