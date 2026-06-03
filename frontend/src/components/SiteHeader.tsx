@@ -18,7 +18,7 @@ export default function SiteHeader() {
     // 컨테이너: sticky top-0 z-50 px-6 pt-4 (UI_SPEC §6.1)
     <div className="sticky top-0 z-50 px-6 pt-4">
       <div
-        className="frost-card max-w-7xl flex items-center justify-between gap-4 px-5 py-3"
+        className="frost-card max-w-7xl mx-auto flex items-center justify-between gap-4 px-5 py-3"
         style={{ borderRadius: 22 }}
       >
         {/* 좌: 브랜드 */}

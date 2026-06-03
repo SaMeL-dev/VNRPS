@@ -46,6 +46,7 @@ import {
   Send,
   Volume2,
   VolumeX,
+  Square,
   ImageOff,
   Image as ImageIcon,
   Check,
@@ -669,7 +670,7 @@ export default function Play() {
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storyId]);
+  }, [storyId, settings.sessionId]);
 
   // ---- Regen 후보 선택 (sendTurn이 참조하므로 먼저 정의) ----
 
@@ -1134,6 +1135,7 @@ export default function Play() {
                   audioPlaying={audioQueue.currentTurnId === turn.turnId && audioQueue.playing}
                   audioDuration={audioQueue.currentFragmentDuration ?? undefined}
                   onReplay={() => audioQueue.replayTurn(turn.turnId)}
+                  onStop={() => audioQueue.stop()}
                 />
               )}
             </div>
@@ -1437,9 +1439,10 @@ interface TurnBlockProps {
   audioPlaying: boolean;
   audioDuration?: number;
   onReplay: () => void;
+  onStop?: () => void;
 }
 
-function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockProps) {
+function TurnBlock({ turn, audioPlaying, audioDuration, onReplay, onStop }: TurnBlockProps) {
   if (turn.role === "user") {
     return (
       <div className="flex justify-end">
@@ -1489,16 +1492,31 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay }: TurnBlockPro
       </div>
 
       <div className="frost-card max-w-[82%] px-5 py-4" style={{ borderRadius: 22 }}>
+        {turn.images.length > 0 && (
+          <div className="mb-3 -mx-2 -mt-1">
+            <SceneRenderer
+              images={turn.images.map((img) => ({
+                url: img.url,
+                placeholderIndex: img.placeholderIndex,
+                arrivedAfterComplete: img.arrivedAfterComplete,
+              }))}
+            />
+          </div>
+        )}
         <div className="flex items-center justify-between gap-3 mb-1.5">
           <span className="font-medium text-sm text-[#000000]">라나</span>
           <button
-            onClick={onReplay}
+            onClick={audioPlaying ? () => onStop?.() : onReplay}
             aria-label={audioPlaying ? "재생 중지" : "듣기"}
             className="flex items-center gap-1 text-[11px] text-[#636363] hover:text-[#007aff]
                        transition-colors"
           >
-            <Volume2 className="h-3 w-3" />
-            {audioPlaying ? "재생 중" : "듣기"}
+            {audioPlaying ? (
+              <Square className="h-3 w-3" />
+            ) : (
+              <Volume2 className="h-3 w-3" />
+            )}
+            {audioPlaying ? "중지" : "듣기"}
           </button>
         </div>
 

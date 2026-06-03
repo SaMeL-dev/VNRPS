@@ -8,9 +8,26 @@
  * - 키보드: 스페이스바 → 즉시 완료, ESC → 즉시 완료
  */
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, type ReactNode } from "react";
 
 const DEFAULT_CPS = 30; // chars per second 기본값
+
+const NARRATION_RE = /(\*[^*]+\*)/g;
+
+function formatNarration(text: string): ReactNode {
+  const parts = text.split(NARRATION_RE);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) => {
+    if (part.startsWith("*") && part.endsWith("*")) {
+      return (
+        <span key={i} className="italic text-[#636363]">
+          {part.slice(1, -1)}
+        </span>
+      );
+    }
+    return <span key={i}>{part}</span>;
+  });
+}
 
 interface TextStreamerProps {
   text: string;
@@ -115,5 +132,5 @@ export default function TextStreamer({
     return () => window.removeEventListener("keydown", handleKey);
   }, [isTyping, showAll]);
 
-  return <>{text.slice(0, displayedChars)}</>;
+  return <>{formatNarration(text.slice(0, displayedChars))}</>;
 }

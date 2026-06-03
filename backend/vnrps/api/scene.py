@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 
 from vnrps.api.deps import RequestContext, get_services, parse_headers
 from vnrps.branch.manager import BranchManager
@@ -587,6 +588,56 @@ async def post_scene_branch(
 
     asyncio.create_task(_run_branch())
     return emitter.streaming_response()
+
+
+# ────────────────────────────────────────────
+# GET /scene/image/{turn_id}  (§5.11)
+# ────────────────────────────────────────────
+
+@router.get("/image/{turn_id}")
+async def get_scene_image(
+    turn_id: int,
+    regen: int | None = None,
+    ctx: RequestContext = Depends(parse_headers),
+):
+    """씬 이미지 파일 응답 — API_SPEC §5.11.
+
+    경로 패턴은 backend/vnrps/api/turn.py:_resolve_scene_cache 및
+    backend/vnrps/orchestrator.py:_generate_and_emit_image의 저장 경로와 동일:
+        stories/{story_id}/users/{user_id}/sessions/{session_id}/scene_cache/{turn_id}.png
+
+    regen 쿼리가 있으면 `{turn_id}_regen_{regen}.png`로 조회.
+    파일 없으면 404 (§5.11.3).
+    """
+    svc = get_services()
+    settings = svc.settings_manager.settings
+
+    db_path = Path(
+        settings.db.sqlite_path_template.format(
+            story=ctx.story_id, user=ctx.user_id, session=ctx.session_id
+        )
+    )
+    scene_cache_dir = db_path.parent / "scene_cache"
+
+    if regen is not None:
+        filename = f"{turn_id}_regen_{regen}.png"
+    else:
+        filename = f"{turn_id}.png"
+
+    image_path = scene_cache_dir / filename
+    if not image_path.exists() or not image_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "IMAGE_NOT_FOUND",
+                    "stage": "validation",
+                    "message": f"이미지 파일을 찾을 수 없습니다: {filename}",
+                }
+            },
+        )
+
+    return FileResponse(str(image_path), media_type="image/png")
 
 
 # ── 내부 헬퍼 ──

@@ -41,6 +41,11 @@ OPUS_MIN_CACHE_TOKENS = 4096
 # 정적 prefix 마지막 블록에 부착할 cache_control 마커.
 EPHEMERAL_1H = {"type": "ephemeral", "ttl": "1h"}
 
+# 프롬프트 캐싱 토글 (Phase 1~2 한정, plan 3-4 결정).
+# False면 cache_control 마커 미부착 + 4096 underflow 경고 미출력.
+# True 복귀만으로 기존 캐싱 로직 그대로 재활성화 가능.
+ENABLE_PROMPT_CACHING = False
+
 
 def attach_cache_control_to_last(
     static_blocks: list[dict],
@@ -54,7 +59,10 @@ def attach_cache_control_to_last(
 
     Returns:
         deepcopy된 새 리스트. 원본 변경 없음.
+        ENABLE_PROMPT_CACHING=False면 cache_control 미부착 사본만 반환.
     """
+    if not ENABLE_PROMPT_CACHING:
+        return list(static_blocks)
     if not static_blocks:
         return []
     out = deepcopy(static_blocks)
@@ -121,7 +129,8 @@ class ClaudeAdapter:
         client = self._get_client()
 
         # content block 배열 모드 사전 점검 (4096 미만 경고)
-        if isinstance(system_prompt, list):
+        # ENABLE_PROMPT_CACHING=False면 경고도 생략 (cache_control 미부착이므로 무의미).
+        if isinstance(system_prompt, list) and ENABLE_PROMPT_CACHING:
             self._warn_if_cache_underflow(system_prompt)
 
         async with client.messages.stream(

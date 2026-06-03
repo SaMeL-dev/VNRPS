@@ -105,7 +105,7 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
         setSessions([]);
       })
       .finally(() => setLoading(false));
-  }, [settings.userId]);
+  }, [settings.userId, settings.sessionId]);
 
   useEffect(() => {
     fetchSessions();

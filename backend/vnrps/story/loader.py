@@ -7,10 +7,13 @@ get_opening_scene)는 그대로 유지.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Optional
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 
 class StoryLoader:
@@ -49,7 +52,10 @@ class StoryLoader:
         """persona.yaml 본문 반환 (시스템 프롬프트 주입용)."""
         path = self.story_path(story_id) / "persona.yaml"
         if path.exists():
-            return path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8")
+            logger.debug("load_persona: path=%s len=%d", path, len(text))
+            return text
+        logger.debug("load_persona: path not found path=%s", path)
         return ""
 
     def get_opening_scene(self, story_id: str) -> Optional[str]:
