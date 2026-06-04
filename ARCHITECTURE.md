@@ -395,7 +395,12 @@ Refusal Detector: 첫 200자 거부 패턴 매칭?
 
 **호출 형태 (Claude)**
 - Anthropic Python SDK 사용
-- 모델: `claude-opus-4-7` 또는 사용자 지정
+- 모델 옵션 (v0.2.16 갱신):
+  - `claude-opus-4-7` (메인, 기본값) — 라나 캐릭터 연기 최우선, 비용↑
+  - `claude-sonnet-4-5` — 균형형, QA 단계에서 비용 절감용
+  - `claude-sonnet-4-6` — 균형형 최신, QA 단계에서 비용 절감용
+- 사용자가 SettingsPanel/LLMSwitcher에서 런타임 전환 (API_SPEC §5.8 `/llm/switch` `target_model`)
+- 모델별 캐시 최소 토큰: Opus 4.7 = 4096, Sonnet 4.5/4.6 = 1024
 - 스트리밍 응답 → Backend가 메타 태그 단위로 파싱·분기
 
 **호출 형태 (Gemini, fallback)**
@@ -766,7 +771,7 @@ llm:
   retry_on_refusal: 1           # 거부 시 재시도 횟수
 
   claude:
-    model: "claude-opus-4-7"
+    model: "claude-opus-4-7"    # v0.2.16: "claude-opus-4-7" | "claude-sonnet-4-5" | "claude-sonnet-4-6"
     api_key: ""                 # 환경변수 ANTHROPIC_API_KEY 우선
     temperature: 1.0
     max_tokens: 4096

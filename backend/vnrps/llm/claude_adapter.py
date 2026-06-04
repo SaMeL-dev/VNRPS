@@ -1,14 +1,16 @@
 """Claude LLM Adapter — API_SPEC §7.1.
 
-anthropic SDK AsyncAnthropic를 사용한 Claude Opus 스트리밍 호출.
+anthropic SDK AsyncAnthropic를 사용한 Claude (Opus/Sonnet) 스트리밍 호출.
 스트리밍 완료 후 last_usage에 실제 토큰 수 + 캐시 적중 통계를 기록.
 
 11단계-B (v0.2.12) — 프롬프트 캐싱 (Anthropic ephemeral 1h):
 - system 파라미터를 content block 배열로 전달 가능.
 - 정적 prefix 마지막 블록에 `cache_control: {"type": "ephemeral", "ttl": "1h"}` 부착.
 - 비용 multiplier: cache write 2.00× (첫 턴 1회), cache read 0.10× (이후).
-- Opus 4.7 최소 캐시 블록 크기 = 4096 tokens.
-  4096 미만이면 cache_control 마커 부착해도 silently ignored됨 (코드는 그대로 부착 OK).
+- 모델별 최소 캐시 블록 크기:
+  - Opus 4.7: 4096 tokens
+  - Sonnet 4.5/4.6: 1024 tokens
+  미만이면 cache_control 마커 부착해도 silently ignored됨 (코드는 그대로 부착 OK).
 
 v0.2.13 — Output Order를 정적 prefix → 동적 suffix로 이동:
 - image/suggestions 토글 변화 시 캐시 무효화 회피.
@@ -20,6 +22,11 @@ v0.2.13 — Output Order를 정적 prefix → 동적 suffix로 이동:
 2. 시스템 프롬프트 정적 prefix 구성 변경 ([1] Persona 블록 본문 변경)
 3. 1시간 이상 자리 비움 (TTL "1h" 만료)
    ※ image/suggestions 토글 변화는 v0.2.13에서 Output Order 동적 이동으로 해소 (캐시 무효화 X)
+
+Dual-Auth + Sonnet plan (2026-06-04 결정):
+- 답변 LLM 옵션에 Sonnet 4.5/4.6 추가 (비용 완화 목적, QA 단계).
+- dual-auth(OAuth) 경로는 6.15 이후 별도 작업으로 분리.
+- 모델별 최소 캐시 토큰을 MIN_CACHE_TOKENS 맵으로 분리.
 """
 
 from __future__ import annotations
@@ -32,11 +39,24 @@ from typing import Any, AsyncIterator
 import httpx
 from anthropic import AsyncAnthropic
 
+from vnrps.schemas.settings import ClaudeModelId
+
 logger = logging.getLogger(__name__)
 
-# Opus 4.7 최소 캐시 블록 크기 (Anthropic 공식 문서).
-# Sonnet 4.6은 1024 tokens, Opus 4.7은 4096 tokens.
-OPUS_MIN_CACHE_TOKENS = 4096
+# 모델별 최소 캐시 블록 크기 (Anthropic 공식 문서).
+# 미만이면 cache_control 마커가 silently ignored됨.
+MIN_CACHE_TOKENS: dict[str, int] = {
+    "claude-opus-4-7": 4096,
+    "claude-sonnet-4-5": 1024,
+    "claude-sonnet-4-6": 1024,
+}
+
+# 모델 미식별 시 fallback (Opus 기준의 보수적 임계).
+_DEFAULT_MIN_CACHE_TOKENS = 4096
+
+# Opus 4.7 최소 캐시 블록 크기 — 호환성 유지용 상수.
+# 신규 코드는 MIN_CACHE_TOKENS[model] 사용 권장.
+OPUS_MIN_CACHE_TOKENS = MIN_CACHE_TOKENS["claude-opus-4-7"]
 
 # 정적 prefix 마지막 블록에 부착할 cache_control 마커.
 EPHEMERAL_1H = {"type": "ephemeral", "ttl": "1h"}
@@ -85,10 +105,10 @@ class ClaudeAdapter:
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "claude-opus-4-7",
+        model: ClaudeModelId = "claude-opus-4-7",
     ) -> None:
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
-        self._model = model
+        self._model: ClaudeModelId = model
         self._client: AsyncAnthropic | None = None
         # last_usage 키: input_tokens / output_tokens / cache_read_tokens / cache_creation_tokens
         self.last_usage: dict | None = None
@@ -97,6 +117,29 @@ class ClaudeAdapter:
         if self._client is None:
             self._client = AsyncAnthropic(api_key=self._api_key)
         return self._client
+
+    @property
+    def model(self) -> ClaudeModelId:
+        """현재 활성 모델 ID. POST /llm/switch + llm_switched payload용."""
+        return self._model
+
+    def set_model(self, model: ClaudeModelId) -> None:
+        """런타임 모델 교체. AsyncAnthropic client 캐시는 모델 비의존이라 무효화 불필요.
+
+        호출자(POST /llm/switch 핸들러)는 본 메서드 호출 후 settings.llm.claude.model도
+        영구 갱신해야 함 (SettingsManager.patch 경유).
+        """
+        if model not in MIN_CACHE_TOKENS:
+            # 신규 모델 ID 추가 시 MIN_CACHE_TOKENS 맵 동시 갱신 필요.
+            logger.warning(
+                "set_model: %s가 MIN_CACHE_TOKENS 맵에 없음. fallback=%d 사용.",
+                model, _DEFAULT_MIN_CACHE_TOKENS,
+            )
+        self._model = model
+
+    def _min_cache_tokens(self) -> int:
+        """현재 모델의 최소 캐시 블록 크기."""
+        return MIN_CACHE_TOKENS.get(self._model, _DEFAULT_MIN_CACHE_TOKENS)
 
     async def stream_response(
         self,
@@ -128,7 +171,7 @@ class ClaudeAdapter:
         self.last_usage = None
         client = self._get_client()
 
-        # content block 배열 모드 사전 점검 (4096 미만 경고)
+        # content block 배열 모드 사전 점검 (모델별 임계 미만 경고)
         # ENABLE_PROMPT_CACHING=False면 경고도 생략 (cache_control 미부착이므로 무의미).
         if isinstance(system_prompt, list) and ENABLE_PROMPT_CACHING:
             self._warn_if_cache_underflow(system_prompt)
@@ -152,12 +195,15 @@ class ClaudeAdapter:
             }
             self._log_cache_stats(self.last_usage)
 
-    @staticmethod
-    def _warn_if_cache_underflow(system_blocks: list[dict]) -> None:
-        """정적 prefix 합산 토큰이 OPUS_MIN_CACHE_TOKENS 미만이면 경고 출력.
+    def _warn_if_cache_underflow(self, system_blocks: list[dict]) -> None:
+        """정적 prefix 합산 토큰이 현재 모델의 MIN_CACHE_TOKENS 미만이면 경고 출력.
 
         cache_control 마커 부착된 블록까지의 누적 토큰을 계산.
         마커가 부착된 블록이 없으면 캐싱 의도 없음 → 점검 skip.
+
+        모델별 임계 (Anthropic 공식):
+        - Opus 4.7: 4096 tokens
+        - Sonnet 4.5/4.6: 1024 tokens
         """
         cached_until_idx: int | None = None
         for i, block in enumerate(system_blocks):
@@ -171,12 +217,14 @@ class ClaudeAdapter:
             if isinstance(block, dict) and block.get("type") == "text":
                 total_chars += len(block.get("text", ""))
         est_tokens = estimate_block_tokens("x" * total_chars)
-        if est_tokens < OPUS_MIN_CACHE_TOKENS:
+        min_tokens = self._min_cache_tokens()
+        if est_tokens < min_tokens:
             logger.warning(
-                "캐시 미적용 가능성 (정적 prefix 토큰 부족: ~%d tokens < %d). "
+                "캐시 미적용 가능성 (정적 prefix 토큰 부족: ~%d tokens < %d, model=%s). "
                 "cache_control 마커는 silently ignored됨.",
                 est_tokens,
-                OPUS_MIN_CACHE_TOKENS,
+                min_tokens,
+                self._model,
             )
 
     @staticmethod

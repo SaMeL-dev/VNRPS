@@ -33,7 +33,7 @@ import { toast } from "sonner";
 import SettingsPanel from "../components/SettingsPanel";
 import LLMSwitcher, { RefusalDialog } from "../components/LLMSwitcher";
 import DebugConsole, { useDebugConsoleData } from "../components/DebugConsole";
-import type { ActiveProvider } from "../contexts/SettingsContext";
+import type { ActiveProvider, ClaudeModelId } from "../contexts/SettingsContext";
 
 export const Route = createFileRoute("/play/$id")({
   component: Play,
@@ -1320,9 +1320,22 @@ export default function Play() {
         isOpen={llmSwitcherOpen}
         onClose={() => setLlmSwitcherOpen(false)}
         currentProvider={settings.activeProvider}
-        onSwitched={(newProvider: ActiveProvider) => {
-          updateSettings({ activeProvider: newProvider });
-          showToast(`LLM이 ${newProvider === "claude" ? "Claude Opus 4.7" : "Gemini 3.1 Pro"}로 전환됐습니다.`, 3000);
+        currentClaudeModel={settings.claudeModel}
+        onSwitched={(newProvider: ActiveProvider, newModel?: ClaudeModelId) => {
+          const delta: Parameters<typeof updateSettings>[0] = { activeProvider: newProvider };
+          if (newModel !== undefined) delta.claudeModel = newModel;
+          updateSettings(delta);
+          // 표시 레이블 생성
+          const modelLabels: Record<string, string> = {
+            "claude-opus-4-7": "Claude Opus 4.7",
+            "claude-sonnet-4-5": "Claude Sonnet 4.5",
+            "claude-sonnet-4-6": "Claude Sonnet 4.6",
+          };
+          const label =
+            newProvider === "claude"
+              ? (newModel ? (modelLabels[newModel] ?? newModel) : "Claude")
+              : "Gemini 3.1 Pro";
+          showToast(`LLM이 ${label}로 전환됐습니다.`, 3000);
         }}
         sessionId={settings.sessionId}
         storyId={storyId}

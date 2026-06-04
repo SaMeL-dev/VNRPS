@@ -21,6 +21,11 @@ import {
 
 export type VoiceMode = "full" | "dialogue_only";
 export type ActiveProvider = "claude" | "gemini";
+/** Claude 모델 식별자 (v0.2.15+ — Sonnet 4.5/4.6 추가) */
+export type ClaudeModelId =
+  | "claude-opus-4-7"
+  | "claude-sonnet-4-5"
+  | "claude-sonnet-4-6";
 
 export interface SuggestionsSettings {
   enabled: boolean;
@@ -39,6 +44,8 @@ export interface AppSettings {
   imageEnabled: boolean;
   suggestions: SuggestionsSettings;
   activeProvider: ActiveProvider;
+  /** 활성 Claude 모델. provider=gemini 시에도 유지 (다음 Claude 전환 시 복원 기준) */
+  claudeModel: ClaudeModelId;
   debug: DebugSettings;
   // 헤더 표시 식별자
   storyId: string;
@@ -53,6 +60,10 @@ export interface AppSettings {
 interface ApiSettingsResponse {
   llm: {
     active_provider: "claude" | "gemini";
+    /** claude 서브 설정. model 필드 포함 (v0.2.15+) */
+    claude?: {
+      model?: ClaudeModelId;
+    };
   };
   tts: {
     voice_mode: "full" | "dialogue_only";
@@ -106,6 +117,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     clickAutoSend: false,
   },
   activeProvider: "claude",
+  claudeModel: "claude-opus-4-7",
   debug: {
     enabled: false,
     logPrompts: false,
@@ -122,6 +134,10 @@ const DEFAULT_SETTINGS: AppSettings = {
 function mapApiToSettings(api: ApiSettingsResponse): Partial<AppSettings> {
   return {
     activeProvider: api.llm.active_provider,
+    // claude.model 필드가 백엔드 응답에 포함된 경우만 매핑 (optional)
+    ...(api.llm.claude?.model !== undefined && {
+      claudeModel: api.llm.claude.model,
+    }),
     voiceMode: api.tts.voice_mode,
     imageEnabled: api.image.enabled,
     suggestions: {
@@ -194,6 +210,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       if (delta.suggestions !== undefined) next.suggestions = { ...prev.suggestions, ...delta.suggestions };
       if (delta.debug !== undefined) next.debug = { ...prev.debug, ...delta.debug };
       if (delta.activeProvider !== undefined) next.activeProvider = delta.activeProvider;
+      if (delta.claudeModel !== undefined) next.claudeModel = delta.claudeModel;
       return next;
     });
 
@@ -245,6 +262,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       if (delta.suggestions !== undefined) next.suggestions = { ...prev.suggestions, ...delta.suggestions };
       if (delta.debug !== undefined) next.debug = { ...prev.debug, ...delta.debug };
       if (delta.activeProvider !== undefined) next.activeProvider = delta.activeProvider;
+      if (delta.claudeModel !== undefined) next.claudeModel = delta.claudeModel;
       if (delta.storyId !== undefined) next.storyId = delta.storyId;
       if (delta.sessionId !== undefined) next.sessionId = delta.sessionId;
       if (delta.userId !== undefined) next.userId = delta.userId;

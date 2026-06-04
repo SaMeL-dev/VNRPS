@@ -1140,7 +1140,8 @@ type MemoryEditorProps = {
 - 토글 2 `suggestions.click_auto_send` (자동 전송 ON/OFF, 기본 OFF, 토글 1 OFF 시 비활성)
 
 **4. AI 모델**
-- 현재 LLM 표기 + "전환" 버튼 → LLMSwitcher 진입
+- 현재 LLM 표기 (provider + 모델명 병기, v0.1.6 갱신): `"Claude · Opus 4.7"` / `"Claude · Sonnet 4.5"` / `"Claude · Sonnet 4.6"` / `"Gemini · 3.1 Pro"`
+- "전환" 버튼 → LLMSwitcher 진입
 - API 사용량 (debug_mode 시만): 누적 토큰 / 비용 추정
 
 **5. 디버그**
@@ -1261,17 +1262,25 @@ type SettingsContextValue = {
 
 **구조**
 - 헤딩: "AI 모델 전환"
-- 본문: 안내문 + Radio 그룹
-  - ◉ Claude Opus 4.7 (메인) — "라나 캐릭터 연기에 최적화"
+- 본문: 안내문 + Provider Radio 그룹
+  - ◉ Claude (메인) — "라나 캐릭터 연기에 최적화"
   - ○ Gemini 3.1 Pro (보조) — "Safety 우회, NSFW 세부묘사 자유도 높음"
+- **Claude 모델 Radio 그룹** (v0.1.6 신규, provider=claude 선택 시만 노출):
+  - ◉ Claude Opus 4.7 — "최고 품질, 비용↑"
+  - ○ Claude Sonnet 4.5 — "균형형, 비용↓ (QA용)"
+  - ○ Claude Sonnet 4.6 — "균형형 최신, 비용↓ (QA용)"
 - 변경 범위 Radio (v0.1.3 갱신, ARCHITECTURE §3.4.1 / §4.6.1 정합):
   - ◉ 이 씬에 한정 (`scope: "scene"`) — "5턴 후 또는 다음날 시작 시 Claude로 자동 복귀"
   - ○ 영구 변경 (`scope: "permanent"`) — "config.yaml에 저장, 사용자 명시 재전환 시까지 유지"
+  - **scope 토글 비활성 조건** (v0.1.6 신규): Claude 모델을 변경하면 scope 토글이 disabled 상태가 되고 "모델 변경 시 영구 적용" 배지로 고정. provider만 변경 시 기존 동작 유지
 - 푸터: pill-ghost "취소" + pill-primary "전환"
 
 **API 매핑**
-- 전환 시: `POST /llm/switch` (body: `{ provider: "gemini", scope: "scene" | "permanent" }`)
-- 활성 LLM 표기 갱신 (`scene_state.active_llm`)
+- 전환 시: `POST /llm/switch` (body: `{ target_provider, target_model?, scope? }`, API_SPEC §5.8 정합)
+  - `target_model`은 provider=claude일 때만 의미. 미지정 시 현재 모델 유지
+  - `target_model` 지정 시 `scope`는 항상 `permanent` 강제 (백엔드에서 적용)
+- 응답의 `active_model`을 받아 SettingsContext.claudeModel 갱신
+- 활성 LLM 표기 갱신 (`scene_state.active_llm` + 모델명 함께)
 
 **거부 감지 케이스 다이얼로그**
 - SSE `refusal_detected` 후 retry 1회까지 자동, 재거부 시 `turn_paused` 이벤트
