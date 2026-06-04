@@ -64,6 +64,8 @@ class MemoryUpdatedPayload(BaseModel):
     title: str
     # v0.2.10: API_SPEC §6.3.7. 구 `scene_end_meta_tag`/`periodic` 폐기,
     # `turn_window_threshold` / `time_advance_day` 신설 (ARCHITECTURE §3.4.1 트리거 2종).
+    # v0.2.15: `gauge_changed` 추가 (ARCHITECTURE §3.4.2 게이지 시스템).
+    # Forbidden 9는 신규 이벤트 추가 금지, enum 확장은 미해당 (CLAUDE.md §12 선례화).
     trigger: Literal[
         "turn_window_threshold",
         "time_advance_day",
@@ -71,7 +73,13 @@ class MemoryUpdatedPayload(BaseModel):
         "user_edit",
         "turn_edit",
         "turn_delete",
+        "gauge_changed",
     ]
+    # v0.2.15: trigger="gauge_changed"일 때만 동봉. UI GaugePanel 갱신용.
+    # 형식: {affection: int, submission: int, stage: int,
+    #        delta: {affection: int, submission: int}}
+    # 그 외 trigger에서는 None (None은 SSE 페이로드에 포함되지 않음).
+    gauge_state: Optional[dict] = None
 
 
 class TokenUsagePayload(BaseModel):

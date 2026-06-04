@@ -24,10 +24,12 @@
  */
 
 import { useEffect, useState, useCallback } from "react";
-import { Link, useRouter } from "@tanstack/react-router";
-import { PanelLeftOpen, PanelLeftClose, Plus, Compass } from "lucide-react";
+import { Link, useRouter, useRouterState } from "@tanstack/react-router";
+import { PanelLeftOpen, PanelLeftClose, Plus, Compass, Heart } from "lucide-react";
 import { useSidebar } from "../contexts/SidebarContext";
 import { useSettings } from "../contexts/SettingsContext";
+import { useGauge } from "../contexts/GaugeContext";
+import GaugePanel from "./GaugePanel";
 import type { SessionItem } from "../data/mockSessions";
 
 // ---- SessionItem 변환 헬퍼 (API 응답 → SessionItem) ----
@@ -82,9 +84,26 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
   const { settings, setSession } = useSettings();
   const router = useRouter();
 
+  // /play/:id 라우트 여부 판단 — GaugePanel 조건부 렌더 (UI_SPEC §6.15)
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const isPlayRoute = pathname.startsWith("/play/");
+
+  // GaugePanel 초기 로드 (play 진입 시)
+  const { loadFromRelations } = useGauge();
+
+  // GaugePanel popover (접힘 모드에서 아이콘 클릭 시)
+  const [gaugePopoverOpen, setGaugePopoverOpen] = useState(false);
+
   // 세션 목록 상태 (API 결합)
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // ---- GaugePanel 초기 로드: /play/:id 진입 시 관계 계층 gauge_state 조회 ----
+  useEffect(() => {
+    if (isPlayRoute) {
+      void loadFromRelations(settings.sessionId, settings.storyId, settings.userId);
+    }
+  }, [isPlayRoute, settings.sessionId, settings.storyId, settings.userId, loadFromRelations]);
 
   // ---- GET /sessions ----
   const fetchSessions = useCallback(() => {
@@ -149,21 +168,56 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
     setSession(s.storyId, s.id, settings.userId);
   };
 
-  // ---- 접힘 시 A안: 토글 버튼 fixed floating ----
+  // ---- 접힘 시 A안: 토글 버튼 + (play 라우트면) GaugePanel 아이콘 fixed floating ----
   if (collapsed) {
     return (
-      <button
-        onClick={toggle}
-        className="fixed top-1/2 left-0 -translate-y-1/2 z-50 hidden md:flex
-                   h-8 w-8 rounded-full bg-white shadow-md border border-black/5
-                   items-center justify-center hover:bg-white/90 transition-colors"
-        aria-label="사이드바 펼치기"
-      >
-        <PanelLeftOpen
-          className="h-4 w-4"
-          style={{ color: "var(--color-charcoal)" }}
-        />
-      </button>
+      <>
+        <button
+          onClick={toggle}
+          className="fixed top-1/2 left-0 -translate-y-1/2 z-50 hidden md:flex
+                     h-8 w-8 rounded-full bg-white shadow-md border border-black/5
+                     items-center justify-center hover:bg-white/90 transition-colors"
+          aria-label="사이드바 펼치기"
+        >
+          <PanelLeftOpen
+            className="h-4 w-4"
+            style={{ color: "var(--color-charcoal)" }}
+          />
+        </button>
+
+        {/* 접힘 + play 라우트: GaugePanel 아이콘 + popover (UI_SPEC §6.15) */}
+        {isPlayRoute && (
+          <div className="fixed top-[calc(50%+40px)] left-0 z-50 hidden md:flex">
+            <button
+              onClick={() => setGaugePopoverOpen((v) => !v)}
+              className="h-8 w-8 rounded-full bg-white shadow-md border border-black/5
+                         flex items-center justify-center hover:bg-white/90 transition-colors"
+              aria-label="게이지 패널 열기"
+              aria-expanded={gaugePopoverOpen}
+            >
+              <Heart className="h-4 w-4" style={{ color: "var(--accent-affection)" }} />
+            </button>
+
+            {/* Popover 패널 */}
+            {gaugePopoverOpen && (
+              <>
+                {/* 외부 클릭 닫기 오버레이 */}
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setGaugePopoverOpen(false)}
+                  aria-hidden="true"
+                />
+                <div
+                  className="absolute left-9 top-0 z-50 frost-card shadow-md min-w-[220px]"
+                  style={{ borderRadius: 16 }}
+                >
+                  <GaugePanel collapsed={false} />
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </>
     );
   }
 
@@ -273,6 +327,13 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
             ))
           )}
         </nav>
+
+        {/* ---- GaugePanel 하단 고정 슬롯 (/play/:id 라우트에서만 렌더, UI_SPEC §6.15) ---- */}
+        {isPlayRoute && (
+          <div className="shrink-0 border-t border-black/5">
+            <GaugePanel collapsed={false} />
+          </div>
+        )}
 
         {/* ---- 새 스토리 탐색 푸터 ---- */}
         <div className="p-3 shrink-0 border-t border-black/5">

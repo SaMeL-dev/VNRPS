@@ -69,12 +69,33 @@ export interface SuggestionsPayload {
   candidate_id: number | null;
 }
 
+// gauge_state 페이로드 (API_SPEC §6.3.7, v0.2.15)
+export interface GaugeStatePayload {
+  affection: number;
+  submission: number;
+  stage: number;
+  delta?: {
+    affection?: number;
+    submission?: number;
+  };
+}
+
 export interface MemoryUpdatedPayload {
   tier: "working" | "short_term" | "long_term" | "relations" | "goals";
   entry_id: string;
   action: "added" | "updated" | "promoted" | "deleted";
   title: string;
-  trigger: "turn_window_threshold" | "time_advance_day" | "slot_overflow" | "user_edit" | "turn_edit" | "turn_delete";
+  /** v0.2.15: gauge_changed trigger 추가 (API_SPEC §6.3.7) */
+  trigger:
+    | "turn_window_threshold"
+    | "time_advance_day"
+    | "slot_overflow"
+    | "user_edit"
+    | "turn_edit"
+    | "turn_delete"
+    | "gauge_changed";
+  /** trigger="gauge_changed" 시에만 동봉 (API_SPEC §6.3.7) */
+  gauge_state?: GaugeStatePayload;
 }
 
 export interface TokenUsagePayload {

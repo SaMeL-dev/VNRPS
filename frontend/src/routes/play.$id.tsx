@@ -53,6 +53,7 @@ import {
 } from "lucide-react";
 
 import { useSettings } from "../contexts/SettingsContext";
+import { useGauge } from "../contexts/GaugeContext";
 import { useSceneStream } from "../hooks/useSceneStream";
 import { useAudioQueue } from "../hooks/useAudioQueue";
 import { useRegenCandidates } from "../hooks/useRegenCandidates";
@@ -76,6 +77,7 @@ import type {
   SceneImagePayload,
   RefusalDetectedPayload,
   SuggestionsPayload,
+  MemoryUpdatedPayload,
   TurnCompletePayload,
   TurnPausedPayload,
   ErrorPayload,
@@ -258,6 +260,9 @@ export default function Play() {
 
   // Regen 후보
   const regen = useRegenCandidates();
+
+  // GaugeContext — memory_updated(gauge_changed) 수신 시 GaugePanel 갱신
+  const { updateFromSSE: updateGauge } = useGauge();
 
   // 현재 스트리밍 중인 턴 ID ref (클로저 문제 방지)
   const streamingTurnIdRef = useRef<number | null>(null);
@@ -575,10 +580,34 @@ export default function Play() {
     onBranchProgress: handleBranchProgress,
     onBranchCompleted: handleBranchCompleted,
     onBranchFailed: handleBranchFailed,
-    onMemoryUpdated: (p) => {
+    onMemoryUpdated: (p: MemoryUpdatedPayload) => {
       console.debug("[memory_updated]", p);
       debugData.appendSseEvent("memory_updated", p);
       debugData.appendMemoryUpdated(p);
+
+      if (p.trigger === "gauge_changed") {
+        // gauge_changed → GaugePanel 실시간 갱신 (UI_SPEC §7.1, §6.15)
+        // gauge_state 페이로드가 동봉된 경우만 처리 (API_SPEC §6.3.7)
+        if (p.gauge_state) {
+          // entry_id 규칙: rel_gauge_<character> (API_SPEC §11.6)
+          const characterId = p.entry_id.replace("rel_gauge_", "");
+          updateGauge({
+            character_id: characterId,
+            affection: p.gauge_state.affection,
+            submission: p.gauge_state.submission,
+            stage: p.gauge_state.stage,
+            delta: p.gauge_state.delta,
+          });
+        }
+        // gauge_changed는 MemoryEditor 새로고침 불필요 (관계 계층의 내부 JSON 갱신)
+        return;
+      }
+
+      // 그 외 trigger → MemoryEditor 새로고침 흐름 유지 (회귀 방지)
+      // turn_window_threshold / time_advance_day / slot_overflow /
+      // user_edit / turn_edit / turn_delete
+      // (현재 구현: MemoryEditor는 독립 컴포넌트로 열려있을 때 해당 tier 새로고침)
+      // NOTE: MemoryEditor 자동 새로고침 연결은 MemoryEditor 내부 구현 시 처리
     },
     onTokenUsage: (p) => {
       console.debug("[token_usage]", p);

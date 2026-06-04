@@ -1,9 +1,9 @@
 # VNRPS Functional Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.1 (Gemma 트리거 명세 동기 반영 — S-02·S-15 표현 정합 + scope=scene 의미 명시)
-> **Last Updated:** 2026-05-22
-> **참조 문서:** `ARCHITECTURE.md` v0.2.10, `API_SPEC.md` v0.2.4, `UI_SPEC.md` v0.1.3, `PERSONA.md`
+> **Version:** 0.1.2 (컴파일드 타워 — 게이지·단계 시스템 시나리오 3종 신설 (S-21, S-22, S-23) + Gauge System 그룹 추가)
+> **Last Updated:** 2026-06-03
+> **참조 문서:** `ARCHITECTURE.md` v0.2.15, `API_SPEC.md` v0.2.15, `UI_SPEC.md` v0.1.5, `PERSONA.md` v0.2.3
 
 ---
 
@@ -27,8 +27,8 @@
 
 0. 문서 목적
 1. 목차
-2. 시나리오 분류 (9개 그룹)
-3. 시나리오 명세 (20개)
+2. 시나리오 분류 (10개 그룹, v0.1.2)
+3. 시나리오 명세 (23개, v0.1.2)
    - 3.1 Onboarding: S-01
    - 3.2 Core Loop: S-02, S-03, S-04
    - 3.3 Settings: S-05, S-06, S-07
@@ -39,13 +39,14 @@
    - 3.8 Error Recovery: S-15
    - 3.9 Debug: S-16
    - 3.10 Session (Should-Have): S-17, S-18, S-19, S-20
+   - 3.11 Gauge System (v0.1.2 신규): S-21, S-22, S-23
 4. 시나리오 매트릭스 (스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증 항목)
 5. Phase 1 완료 기준 (시나리오 버전)
 6. 변경 이력
 
 ---
 
-## 2. 시나리오 분류 (9개 그룹)
+## 2. 시나리오 분류 (10개 그룹, v0.1.2)
 
 | 그룹 | 의미 | 시나리오 ID |
 | --- | --- | --- |
@@ -59,6 +60,7 @@
 | Error Recovery | LLM 거부·외부 서비스 다운 등 회복 절차 | S-15 |
 | Debug | 디버그 콘솔·토큰 사용량 확인 | S-16 |
 | Session (Should-Have) | 다중 세션·에피소드 모아보기·라이프사이클 | S-17, S-18, S-19, S-20 |
+| **Gauge System (v0.1.2)** | **호감도·굴복도 게이지 + 6단계 허용/금지 + Mental Stability 안전장치** | **S-21, S-22, S-23** |
 
 각 시나리오는 다음 7개 필드로 명세함.
 
@@ -939,6 +941,87 @@
 
 ---
 
+### 3.11 Gauge System (v0.1.2 신규 — 컴파일드 타워)
+
+ARCHITECTURE §3.4.2 / §4.17 게이지·단계 시스템 + §4.18 안전장치의 사용자 시점 시나리오 3종.
+
+#### S-21 — 게이지 누적 → 단계 전환 → 허용/금지 갱신
+
+**트리거**: 사용자가 라나에게 호감도·굴복도 변동 트리거 행동 (PERSONA.md [State Delta Tag] 트리거 표) 발화 또는 행동
+
+**기대 흐름**
+1. 사용자가 라나에게 진심 어린 칭찬 입력 (예: "오늘 옷 진짜 잘 어울려.")
+2. LLM이 [4] Relations / Goals 블록의 게이지 변동 트리거 표 참조 → 응답 생성 + 마지막 줄에 `[STATE_DELTA: affection=+2]` 출력
+3. backend parser가 `[STATE_DELTA]` 추출 후 본문에서 제거
+4. `MemoryRepository.update_gauge_state(session_id, "lana", delta_affection=2)` 호출
+5. 게이지 갱신 후 새 단계 재계산 (`stages.yaml.stages[].submission_threshold` 비교)
+6. SSE `memory_updated` 송출 (`trigger="gauge_changed"`, `gauge_state` 페이로드 동봉)
+7. 프론트 `useSceneStream`이 trigger 분기 → `GaugePanel` 갱신
+8. UI: 호감도 바 +2 증가 transition (200ms ease-out), 단계 변경 시 펄스 강조 (800ms)
+
+**굴복도 누적 → 단계 전환 시**
+- 굴복도가 stages.yaml의 다음 단계 임계값 도달 시 단계 +1
+- GaugePanel의 단계 뱃지 펄스 강조 (1회, 800ms) + 색상 변경 (`--stage-N` → `--stage-N+1`)
+- 허용·금지 행동 표 갱신 (accordion 닫혀 있어도 내용 변경. 사용자가 펼치면 새 표 확인)
+- 다음 턴 LLM 시스템 프롬프트 [4] 블록에 갱신된 단계 허용/금지 주입 → 라나 응답 행동 범위 확장/축소 자연스럽게 반영
+
+**영향받는 컴포넌트**
+- Backend: `parser/meta_tags.py` (STATE_DELTA 추출), `db/repositories/memory_repo.py` (gauge_state 헬퍼), `orchestrator.py` ([4] 블록 + SSE 발사), `story/loader.py` (stages.yaml 로드)
+- Frontend: `useSceneStream.ts` (gauge_changed 분기), `GaugePanel.tsx`
+- 참조: UI_SPEC §6.15, §7.1 / API_SPEC §6.3.7, §8.1, §11.6 / ARCHITECTURE §3.4.2, §4.17
+
+**검증 항목**: VC-30 (gauge_state 영속화 + GaugePanel 실시간 갱신 + 단계 전환 시 [4] 블록 자동 갱신)
+
+#### S-22 — 단계 위반 행동 시도 → 사과 → 라나 회복 (Mental Stability)
+
+**트리거**: 사용자가 현재 단계의 금지 행동 목록에 해당하는 입력 발화 (예: 0단계 "성적 행위 묘사")
+
+**기대 흐름**
+1. 사용자가 현재 단계 금지 행동 입력
+2. LLM이 [4] Relations / Goals 블록의 현재 단계 금지 목록 참조 → 라나가 거부 반응 출력
+   - 메스가키 톤 유지하면서도 NSFW 진입 차단
+   - Hard Limits 위반(미성년·실재 인물 등)이 아닌 단계 위반은 거부 + 톤 유지
+3. 사용자가 사과 입력 (예: "미안해, 너무 빠른 거였어.")
+4. LLM이 [Character Mental Stability] 룰에 따라 **1턴 내 회복** + 뒤끝 없는 용서 톤으로 응답
+   - 영구 트라우마·우울 묘사 금지
+   - Breaking Points 발화는 일시적 가면 균열로 한정 (다음 턴 메스가키 톤 복귀)
+5. 단계는 변경되지 않음 (사용자 사과로 단계 회복은 발생 X — 단계는 굴복도 누적 기반)
+6. (선택) 호감도가 사과 진정성에 따라 +1~3 변동 가능. LLM 자율 판단
+
+**영향받는 컴포넌트**
+- Persona: PERSONA.md [Character Mental Stability] 룰
+- Backend: 단계 허용/금지 표 매 턴 주입 + 동일 시스템 프롬프트 흐름. 별도 신규 로직 없음
+- Frontend: GaugePanel 변화 없음 (사과 회복은 게이지 변동 트리거 아님, 단 호감도 ±는 LLM 판단)
+
+**검증 항목**: VC-31 (단계 위반 → 사과 → 1턴 회복 + 영구 트라우마 묘사 부재. 30턴 시뮬레이션으로 회복 일관성 검증)
+
+#### S-23 — User Character Boundary 검증 (사용자 캐릭터 행동 묘사 차단)
+
+**트리거**: 임의의 사용자 입력 후 라나 응답 검사
+
+**기대 흐름**
+1. 사용자가 임의의 입력 발화 (예: "오늘 학교에서 무슨 일 있었어?")
+2. LLM이 [User Character Boundary] 룰에 따라 응답 생성
+3. 라나의 응답에 다음 패턴이 **포함되지 않아야 함**:
+   - "오빠가 미소지었다"
+   - "오빠는 속으로 ~라고 생각했다"
+   - "오빠가 X를 했다"
+   - 사용자 캐릭터의 발화 인용 (사용자가 직접 입력하지 않은 발화)
+4. 라나의 응답에 다음은 **허용**:
+   - 라나가 오빠를 바라보는 시선 묘사 ("그녀는 오빠를 흘끗 쳐다봤다")
+   - 라나가 추측한 오빠의 표정 ("오빠는 좀 피곤해 보였다" — 라나 시점 인식)
+   - 환경·분위기 묘사 ("거실은 조용했다")
+   - 라나 본인의 발화·행동·생각
+
+**영향받는 컴포넌트**
+- Persona: PERSONA.md [User Character Boundary] 룰
+- Backend: 별도 검증 로직 없음. 페르소나 룰 + LLM 자가 통제. 운영 평가로 일관성 확인
+- Frontend: 변화 없음
+
+**검증 항목**: VC-32 (50턴 시뮬레이션에서 사용자 캐릭터 직접 행동 묘사 사례 0건. 환각 사례 발생 시 PERSONA.md 룰 강화 검토)
+
+---
+
 ## 4. 시나리오 매트릭스
 
 스코프 항목 ↔ 시나리오 ID ↔ 영향받는 컴포넌트 ↔ ARCHITECTURE §8 검증 항목 매핑. 누락 탐지용 단일 표.
@@ -1057,3 +1140,4 @@ ARCHITECTURE.md §7.1 Phase 1 완료 기준을 시나리오 ID로 매핑. 통합
 | --- | --- | --- |
 | 2026-05-17 | 0.1.0 | **최초 작성 (Phase 1 MVP 사용자 시나리오 명세 확정)**:<br>- 시나리오 분류 9개 그룹 (Onboarding · Core Loop · Settings · Regen · Turn Edit · Branch · Memory Edit · Error Recovery · Debug · Session)<br>- 시나리오 20개 명세 (MVP 커버 16개 + Should-Have 커버 4개)<br>- 각 시나리오 7개 필드 (트리거·전제·흐름·후제·영향 컴포넌트·에러 케이스·검증 항목)<br>- 시나리오 매트릭스 (스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증 항목)<br>- Phase 1 완료 기준 시나리오 버전 매핑<br>- 참조: ARCHITECTURE v0.2.5, API_SPEC v0.2.0, UI_SPEC v0.1.0, PERSONA.md |
 | 2026-05-22 | 0.1.1 | **ARCHITECTURE v0.2.10 Gemma 트리거 명세화 + API_SPEC v0.2.4 정합 반영**:<br>**S-02 step 15 표현 갱신**: "씬 종료 메타 태그 감지 시" → 트리거 2종 분기 명시 (5턴 임계 `turn_window_threshold` + `[TIME_ADVANCE: day]` `time_advance_day`)<br>**S-15 step 6 scope 의미 명시**: `scope: "scene"` 박힌 줄에 자동 복귀 트리거 명세 추가 (5턴 임계 OR `[TIME_ADVANCE: day]`)<br>**S-02 검증 항목에 VC-21 신규 추가**: Gemma 트리거 정합성 — 두 트리거 동시 발생 시 `turn_window` 먼저 → `daily_summary` 후속 순서 확인<br>**참조 버전 헤더 갱신**: ARCHITECTURE v0.2.5 → v0.2.10, API_SPEC v0.2.0 → v0.2.4, UI_SPEC v0.1.0 → v0.1.3<br>**비기능 패치**: 본문 결정·시나리오 추가 없음. 트리거 표현 정합화 + 검증 항목 1건 추가 |
+| 2026-06-03 | 0.1.2 | **컴파일드 타워 — 게이지·단계 시스템 시나리오 + Mental Stability + User Character Boundary 검증 시나리오 3종 신설**:<br>**§3.11 Gauge System 그룹 신규** (시나리오 분류 9개 → 10개, 시나리오 20개 → 23개):<br>- **S-21 게이지 누적 → 단계 전환 → 허용/금지 갱신** (`[STATE_DELTA]` 메타 태그 파싱 → `MemoryRepository.update_gauge_state` → SSE `memory_updated.trigger="gauge_changed"` → GaugePanel 갱신, VC-30)<br>- **S-22 단계 위반 → 사과 → 라나 회복 (Character Mental Stability)** — 영구 트라우마 묘사 부재 검증, 1턴 내 회복 (VC-31)<br>- **S-23 User Character Boundary 검증** — 라나 응답에 오빠 행동 묘사 차단 검증 (VC-32)<br>**참조 버전 헤더 갱신**: ARCHITECTURE v0.2.10 → v0.2.15, API_SPEC v0.2.4 → v0.2.15, UI_SPEC v0.1.3 → v0.1.5, PERSONA.md v0.2.2 → v0.2.3<br>**검증 항목**: VC-30, VC-31, VC-32 신규 추가 (게이지 시스템 + 안전장치) |

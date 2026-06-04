@@ -19,6 +19,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from vnrps.image.comfyui_adapter import ComfyUIAdapter
 from vnrps.llm.claude_adapter import attach_cache_control_to_last
@@ -30,6 +31,7 @@ from vnrps.story.loader import StoryLoader
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
     ErrorPayload,
+    MemoryUpdatedPayload,
     SceneImagePayload,
     SuggestionsPayload,
     TextChunkPayload,
@@ -91,6 +93,8 @@ def build_dynamic_suffix_blocks(
     current_turn_id: int,
     image_enabled: bool,
     suggestions_enabled: bool,
+    gauge_state: Optional[dict] = None,
+    stages_def: Optional[dict] = None,
 ) -> list[dict]:
     """동적 suffix content block 배열. 매 턴 변동, cache 마커 X (SoT §8.1, v0.2.13).
 
@@ -99,13 +103,29 @@ def build_dynamic_suffix_blocks(
 
     v0.2.13: Output Order가 정적 prefix → 동적 suffix 마지막으로 이동 (사용자 결정 옵션 B).
     LLM "방금 본 지시" 효과로 출력 형식 준수도 향상 부가 효과.
+
+    v0.2.15: [4] Relations/Goals 블록 확장 — 게이지 상태 + 현재 단계 허용/금지 +
+    게이지 변동 트리거(stages.yaml preferences) 주입. [10] Output Order에
+    Reasoning 5단계 + 메타 태그 5종 출력 순서 가이드 추가.
+
+    Args:
+        gauge_state: MemoryRepository.get_gauge_state 결과 (또는 시드 직후 값).
+            None이면 [게이지 상태] 블록 생략. 형식: {affection, submission, stage}.
+        stages_def: StoryLoader.load_stages 결과. None/빈 dict이면 단계 허용/금지·
+            변동 트리거 블록 생략 (게이지 시스템 비활성 fallback).
     """
     blocks: list[dict] = []
 
-    # [4] Relations / Goals
+    # [4] Relations / Goals (v0.2.15 — 게이지·단계 주입 확장, API_SPEC §8.1)
     relations = memory_ctx.get("relations", [])
     goals = memory_ctx.get("goals", [])
-    blocks.append({"type": "text", "text": f"[4] Relations / Goals\n{relations}\n{goals}"})
+    section_4 = _build_relations_goals_block(
+        relations=relations,
+        goals=goals,
+        gauge_state=gauge_state,
+        stages_def=stages_def,
+    )
+    blocks.append({"type": "text", "text": section_4})
 
     # [5] 세계관 (정적이지만 SoT §8.1 순서상 동적 영역에 위치)
     # NOTE: Phase 2에서 SoT 순서 재검토 시 정적 prefix로 이동 가능
@@ -138,14 +158,183 @@ def build_dynamic_suffix_blocks(
     blocks.append({"type": "text", "text": f"[9] Time Meta\n현재 글로벌 턴 ID: {current_turn_id}"})
 
     # [10] Output Order (강력 통제, v0.2.13에서 정적 → 동적 이동).
+    # v0.2.15: Reasoning 5단계 + 메타 태그 5종 출력 순서 가이드 추가 (API_SPEC §8.1).
     # 응답 직전 노출하여 LLM "방금 본 지시" 효과 + image/suggestions 토글 변화 시 캐시 무효화 회피.
-    output_order = "[10] Output Order\n"
-    output_order += "1. First: [CREATE_IMG: ...]\n" if image_enabled else ""
-    output_order += "2. Then: Full scene response (narration + dialogue) — write with FULL natural length\n"
-    output_order += "3. Last: [SUGGESTIONS: ...]" if suggestions_enabled else ""
-    blocks.append({"type": "text", "text": output_order})
+    blocks.append({"type": "text", "text": _build_output_order_block(
+        image_enabled=image_enabled,
+        suggestions_enabled=suggestions_enabled,
+    )})
 
     return blocks
+
+
+def _build_relations_goals_block(
+    relations: list,
+    goals: list,
+    gauge_state: Optional[dict],
+    stages_def: Optional[dict],
+) -> str:
+    """[4] Relations / Goals 블록 본문 조립 (v0.2.15).
+
+    API_SPEC §8.1 [4] 형식:
+        [관계·목표]
+        <character>: <relationship_type> — <summary>
+
+        [게이지 상태]
+        <character>: 호감도 N/100, 굴복도 N/100, 현재 단계 N (<stage_name>)
+
+        [현재 단계 허용 행동] / [현재 단계 금지 행동]
+        - ...
+
+        [게이지 변동 트리거]
+        호감도 증가: ...
+        호감도 감소: ...
+        굴복도 상승: ...
+        특수 변동: ...
+
+    gauge_state·stages_def가 없으면 [관계·목표] 블록만 출력 (graceful degradation).
+    """
+    lines: list[str] = ["[4] Relations / Goals"]
+
+    # ── [관계·목표] ──
+    lines.append("")
+    lines.append("[관계·목표]")
+    rel_lines: list[str] = []
+    for r in relations or []:
+        if not isinstance(r, dict):
+            continue
+        # 게이지 전용 row(relationship_type=gauge_state)는 [게이지 상태] 블록에서 표현하므로 제외
+        if r.get("relationship_type") == "gauge_state":
+            continue
+        character = r.get("character", "")
+        rtype = r.get("relationship_type", "")
+        summary = r.get("summary", "")
+        rel_lines.append(f"{character}: {rtype} — {summary}")
+    for g in goals or []:
+        if not isinstance(g, dict):
+            continue
+        character = g.get("character", "")
+        goal = g.get("goal", "")
+        status = g.get("status", "")
+        rel_lines.append(f"{character} 목표: {goal} ({status})")
+    if rel_lines:
+        lines.extend(rel_lines)
+    else:
+        lines.append("(없음)")
+
+    # ── [게이지 상태] + 단계 허용/금지 + 변동 트리거 ──
+    if gauge_state and isinstance(gauge_state, dict):
+        character = gauge_state.get("character", "")
+        affection = gauge_state.get("affection", 0)
+        submission = gauge_state.get("submission", 0)
+        stage_level = gauge_state.get("stage", 0)
+        stage_entry = _find_stage_entry(stages_def, stage_level) if stages_def else None
+        stage_name = stage_entry.get("name", "") if stage_entry else ""
+
+        lines.append("")
+        lines.append("[게이지 상태]")
+        lines.append(
+            f"{character}: 호감도 {affection}/100, 굴복도 {submission}/100, "
+            f"현재 단계 {stage_level}"
+            + (f" ({stage_name})" if stage_name else "")
+        )
+
+        if stage_entry:
+            allowed = stage_entry.get("allowed") or []
+            forbidden = stage_entry.get("forbidden") or []
+            if allowed:
+                lines.append("")
+                lines.append("[현재 단계 허용 행동]")
+                for a in allowed:
+                    lines.append(f"- {a}")
+            if forbidden:
+                lines.append("")
+                lines.append("[현재 단계 금지 행동]")
+                for f in forbidden:
+                    lines.append(f"- {f}")
+
+        # 변동 트리거 (LLM이 [STATE_DELTA] 출력 판단에 사용)
+        if stages_def:
+            preferences = stages_def.get("preferences") or {}
+            positive = preferences.get("positive") or []
+            negative = preferences.get("negative") or []
+            lines.append("")
+            lines.append("[게이지 변동 트리거] (LLM이 [STATE_DELTA] 출력 판단에 사용)")
+            if positive:
+                lines.append("호감도 증가: " + "; ".join(positive))
+            if negative:
+                lines.append("호감도 감소: " + "; ".join(negative))
+            lines.append(
+                "굴복도 상승: 사용자의 성적 행동 / 지적 언행 / 정확한 반박 / "
+                "관심 표현 / 신체 접촉 / 질투 행동"
+            )
+            lines.append(
+                "특수 변동: 격정 출력 턴은 호감도 ±5~10, 캐릭터 절정 시 굴복도 +10"
+            )
+
+    return "\n".join(lines)
+
+
+def _find_stage_entry(stages_def: Optional[dict], level: int) -> Optional[dict]:
+    """stages_def['stages']에서 level과 일치하는 entry 반환."""
+    if not stages_def:
+        return None
+    for entry in stages_def.get("stages") or []:
+        if not isinstance(entry, dict):
+            continue
+        if int(entry.get("level", -1)) == level:
+            return entry
+    return None
+
+
+def _build_output_order_block(image_enabled: bool, suggestions_enabled: bool) -> str:
+    """[10] Output Order 블록 본문 (v0.2.15 — Reasoning 5단계 + 메타 태그 5종).
+
+    API_SPEC §8.1 [10] 명세 그대로:
+      Reasoning 5단계 (State → Personality Filter → Action Sequence → Draft → Update)
+      + 실제 출력 순서 (CREATE_IMG → 본문 → SUGGESTIONS → STATE_DELTA → TIME_ADVANCE).
+    """
+    lines: list[str] = ["[10] Output Order"]
+    lines.append("")
+    lines.append("응답 작성 전 다음 5단계를 내부적으로 거친 후 출력하라:")
+    lines.append("1. State — Relations/Goals에서 현재 게이지·단계·허용/금지 표 파악")
+    lines.append(
+        "2. Personality Filter — 페르소나 음색(메스가키 + Tsundere undertone)으로 응답 톤 결정"
+    )
+    lines.append(
+        "3. Action Sequence — 단발 반응 회피, 초기 반응 → 전환 → 후속 비트 다단계 계획"
+    )
+    lines.append(
+        "4. Draft — [CREATE_IMG] → 본문(narration + dialogue, FULL natural length) → "
+        "[SUGGESTIONS] 순으로 작성"
+    )
+    lines.append(
+        "5. Update — 본 턴의 사용자 행동이 [4] 게이지 변동 트리거에 해당하면 "
+        "[STATE_DELTA] 출력. TIME_ADVANCE 조건 충족 시 그 다음 줄."
+    )
+    lines.append("")
+    lines.append("실제 출력 순서 (라인 단위):")
+    if image_enabled:
+        lines.append("1. First: [CREATE_IMG: <english SDXL prompt>]")
+    lines.append(
+        "2. Then: Full scene response (narration + dialogue) — "
+        "write with FULL natural length as if no suggestions exist. "
+        "Do NOT shorten the main response to balance with suggestions."
+    )
+    if suggestions_enabled:
+        lines.append(
+            "3. Then: [SUGGESTIONS: |||옵션1|||옵션2|||옵션3|||] "
+            "(보조 출력, 본문 완성 후 작성)"
+        )
+    lines.append(
+        "4. Then: [STATE_DELTA: affection=±N, submission=+M] "
+        "(게이지 변동 발생 턴에서만, 미발생 시 출력 X — 침묵이 안전 기본값)"
+    )
+    lines.append(
+        "5. Last: [TIME_ADVANCE: morning|afternoon|evening|night|day] "
+        "(시간 전환 조건 충족 턴에서만)"
+    )
+    return "\n".join(lines)
 
 
 class Orchestrator:
@@ -160,6 +349,7 @@ class Orchestrator:
         image_adapter: ComfyUIAdapter,
         story_loader: StoryLoader,
         settings,
+        memory_repo=None,
     ) -> None:
         self._turns = turns_repo
         self._regen = regen_repo
@@ -170,6 +360,11 @@ class Orchestrator:
         self._image = image_adapter
         self._story = story_loader
         self._settings = settings
+        # v0.2.15: 게이지 시스템용 MemoryRepository 직접 호출.
+        # memory_manager는 4계층 조립 책임이고, gauge_state는 relations.summary JSON
+        # 안에 박는 11-B 패턴이라 단순 헬퍼 호출만 필요 → 매니저 우회.
+        # None 전달 시 게이지 시드/갱신 비활성화 (graceful degradation).
+        self._memory_repo = memory_repo
 
     async def process_turn(
         self,
@@ -218,11 +413,24 @@ class Orchestrator:
             working_context=working_context,
         )
 
+        # ── 4.5. 게이지·단계 시스템 (v0.2.15, ARCHITECTURE §3.4.2) ──
+        # stages.yaml 로드 (없으면 빈 dict → 게이지 시스템 비활성)
+        stages_def = self._story.load_stages(story_id)
+        # 게이지 시드 확인·INSERT + 현재 상태 조회. character는 stages.yaml 기준 단일 캐릭터.
+        # MVP는 lana_default만 운용. 추후 다중 캐릭터 확장 시 character 식별 흐름 추가.
+        character = self._resolve_primary_character(story_id, stages_def)
+        gauge_state = await self._ensure_gauge_seeded(
+            session_id=session_id,
+            character=character,
+            stages_def=stages_def,
+        )
+
         # ── 5. 시스템 프롬프트 9단계 조립 (§8) ──
         # 11단계-B (v0.2.12): 정적 prefix + 동적 suffix를 분리한 content block 배열.
         # Claude 호출 시 정적 prefix 마지막 블록에 cache_control: ephemeral 1h 부착
         # → 캐시 적중 시 입력 비용 최대 90% 절감 (Anthropic 공식 docs).
         # Gemini는 main_adapter._blocks_to_string으로 단일 문자열 변환됨.
+        # v0.2.15: dynamic_blocks에 gauge_state + stages_def 추가 주입 ([4] 블록 확장).
         static_blocks = build_static_prefix_blocks(
             story_loader=self._story,
             story_id=story_id,
@@ -234,6 +442,8 @@ class Orchestrator:
             current_turn_id=new_turn_id,
             image_enabled=image_enabled,
             suggestions_enabled=suggestions_enabled,
+            gauge_state=gauge_state,
+            stages_def=stages_def,
         )
         # 정적 prefix 마지막 블록에 cache_control 마커 부착 (deepcopy 반환)
         cached_prefix = attach_cache_control_to_last(static_blocks)
@@ -352,6 +562,23 @@ class Orchestrator:
             active_provider=active_provider,
         )
         await self._sessions.increment_turn_count(session_id)
+
+        # ── 12.4. [STATE_DELTA] 처리 (v0.2.15, ARCHITECTURE §3.4.2 / API_SPEC §6.3.7) ──
+        # parser가 추출한 게이지 변동을 MemoryRepository.update_gauge_state로 반영 →
+        # memory_updated SSE(trigger="gauge_changed") 송출. memory_repo·stages_def
+        # 둘 다 있어야 동작 (graceful degradation).
+        if (
+            self._memory_repo is not None
+            and parsed.state_delta is not None
+            and character is not None
+        ):
+            await self._apply_state_delta(
+                session_id=session_id,
+                character=character,
+                stages_def=stages_def,
+                state_delta=parsed.state_delta,
+                emitter=emitter,
+            )
 
         # ── 12.5. 메모리 트리거 (ARCHITECTURE §3.4.1 / API_SPEC §6.3.7) ──
         # turn_window(5턴 임계) + daily_summary([TIME_ADVANCE: day]) 평가.
@@ -515,3 +742,181 @@ class Orchestrator:
         if chunks and chunks[-1] == "\n":
             chunks.pop()
         return chunks if chunks else [text]
+
+    # ── v0.2.15 게이지·단계 시스템 헬퍼 (ARCHITECTURE §3.4.2) ──
+
+    @staticmethod
+    def _resolve_primary_character(
+        story_id: str, stages_def: Optional[dict]
+    ) -> Optional[str]:
+        """현재 스토리의 1순위 캐릭터 식별자.
+
+        MVP 단일 캐릭터(lana_default) 가정. stages.yaml에 character 필드가 없으므로
+        story_id 매핑으로 도출. 추후 다중 캐릭터 확장 시 stages.yaml 스키마 확장 +
+        story_loader 측 도우미로 이관 (현재는 단순 매핑).
+
+        Returns:
+            "lana" (lana_default 스토리) 또는 None (게이지 시스템 비활성 시).
+        """
+        if not stages_def:
+            return None
+        # MVP: story_id == "lana_default"이면 character = "lana"
+        # (stories/lana_default/characters/lana_state.yaml의 character_id 정합)
+        if story_id == "lana_default":
+            return "lana"
+        # 알려지지 않은 story_id → 게이지 시스템 비활성 (graceful degradation)
+        return None
+
+    async def _ensure_gauge_seeded(
+        self,
+        session_id: str,
+        character: Optional[str],
+        stages_def: Optional[dict],
+    ) -> Optional[dict]:
+        """게이지 상태 조회. 미시드 상태면 stages.yaml.initial 값으로 시드 INSERT.
+
+        ARCHITECTURE §3.4.2 게이지 초기값 시드:
+        - 세션 생성 시 stages.yaml.gauges.<gauge>.initial 값으로 시드
+        - 본 메서드는 매 턴 진입 시점에 idempotent하게 호출 (이미 시드되었으면 no-op)
+        - 위치 결정: orchestrator 진입점 (process_turn 4.5단계). 사유는
+          본 에이전트 보고서 §2 참조.
+
+        Returns:
+            gauge_state dict 또는 None (memory_repo·character·stages_def 누락 시).
+        """
+        if self._memory_repo is None or character is None or not stages_def:
+            return None
+
+        try:
+            current = await self._memory_repo.get_gauge_state(session_id, character)
+            if current is not None:
+                return current
+
+            # 시드 미존재 → stages.yaml.gauges.*.initial로 INSERT
+            gauges = stages_def.get("gauges") or {}
+            initial_affection = int(
+                (gauges.get("affection") or {}).get("initial", 0)
+            )
+            initial_submission = int(
+                (gauges.get("submission") or {}).get("initial", 0)
+            )
+
+            # update_gauge_state는 미존재 시 0에서 시작 후 delta 적용 + INSERT
+            stage_table = _stage_threshold_table(stages_def)
+            result = await self._memory_repo.update_gauge_state(
+                session_id=session_id,
+                character=character,
+                delta_affection=initial_affection,
+                delta_submission=initial_submission,
+                stage_threshold_table=stage_table,
+            )
+            logger.info(
+                "gauge seeded: session=%s character=%s affection=%d submission=%d stage=%d",
+                session_id, character,
+                result["affection"], result["submission"], result["stage"],
+            )
+            # update_gauge_state 반환 dict에는 'previous' 키가 포함되지만, 시드 흐름은
+            # SSE 미발화 (사용자 보이는 변동이 없음). 다음 턴부터 정상 [4] 블록 주입.
+            return {
+                "type": "gauge_state",
+                "character": character,
+                "affection": result["affection"],
+                "submission": result["submission"],
+                "stage": result["stage"],
+            }
+        except Exception as exc:
+            logger.error("_ensure_gauge_seeded 실패: %s", exc)
+            return None
+
+    async def _apply_state_delta(
+        self,
+        session_id: str,
+        character: str,
+        stages_def: Optional[dict],
+        state_delta: dict,
+        emitter: SSEEmitter,
+    ) -> None:
+        """[STATE_DELTA] 적용 + memory_updated SSE 송출 (v0.2.15).
+
+        state_delta 형식 (parser._parse_state_delta_body):
+            {"affection": int|None, "submission": int|None}
+            None인 키는 변동 없음 (LLM 침묵 = 안전 기본값).
+
+        ARCHITECTURE §3.4.2 흐름 3~5단계 + API_SPEC §6.3.7 gauge_changed.
+        - update_gauge_state 호출 (delta 적용 + 단계 재계산)
+        - SSE memory_updated(tier="relations", trigger="gauge_changed",
+          gauge_state={affection, submission, stage, delta})
+        """
+        delta_affection = state_delta.get("affection") or 0
+        delta_submission = state_delta.get("submission") or 0
+
+        if delta_affection == 0 and delta_submission == 0:
+            return  # 변동 0 → SSE 미발화
+
+        try:
+            stage_table = _stage_threshold_table(stages_def) if stages_def else None
+            result = await self._memory_repo.update_gauge_state(
+                session_id=session_id,
+                character=character,
+                delta_affection=delta_affection,
+                delta_submission=delta_submission,
+                stage_threshold_table=stage_table,
+            )
+
+            # API_SPEC §6.3.7 gauge_state 페이로드:
+            # {affection, submission, stage, delta: {affection, submission}}
+            previous = result.get("previous") or {}
+            actual_delta_affection = result["affection"] - int(previous.get("affection", result["affection"]))
+            actual_delta_submission = result["submission"] - int(previous.get("submission", result["submission"]))
+
+            await emitter.emit_memory_updated(
+                MemoryUpdatedPayload(
+                    tier="relations",
+                    entry_id=f"rel_gauge_{character}",
+                    action="updated",
+                    title=f"{character} 호감도/굴복도 변경",
+                    trigger="gauge_changed",
+                    gauge_state={
+                        "affection": result["affection"],
+                        "submission": result["submission"],
+                        "stage": result["stage"],
+                        "delta": {
+                            "affection": actual_delta_affection,
+                            "submission": actual_delta_submission,
+                        },
+                    },
+                )
+            )
+            logger.info(
+                "gauge updated: session=%s character=%s "
+                "affection %d→%d submission %d→%d stage %d→%d",
+                session_id, character,
+                previous.get("affection", 0), result["affection"],
+                previous.get("submission", 0), result["submission"],
+                previous.get("stage", 0), result["stage"],
+            )
+        except Exception as exc:
+            logger.error("_apply_state_delta 실패: %s", exc)
+            # 실패해도 메인 응답 흐름은 중단 X (게이지 SSE만 누락)
+
+
+def _stage_threshold_table(stages_def: Optional[dict]) -> list[dict]:
+    """stages.yaml.stages → memory_repo가 요구하는 임계값 테이블 변환.
+
+    memory_repo._calc_stage는 [{level, submission_threshold}] 형식만 사용.
+    nullable 안전: 빈 list 반환 시 단계 갱신 생략 (현재 stage 유지).
+    """
+    if not stages_def:
+        return []
+    table: list[dict] = []
+    for entry in stages_def.get("stages") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            table.append({
+                "level": int(entry["level"]),
+                "submission_threshold": int(entry["submission_threshold"]),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return table

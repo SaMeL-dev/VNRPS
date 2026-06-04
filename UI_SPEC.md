@@ -1,9 +1,9 @@
 # VNRPS UI Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.4 (QA 3차 정합화 — §6.5 AudioQueue 듣기/중지 토글 시각 표현 명세 갱신)
+> **Version:** 0.1.5 (컴파일드 타워 — GaugePanel 컴포넌트 추가 (14종 → 15종) + memory_updated.trigger=gauge_changed UI 매핑)
 > **Last Updated:** 2026-06-03
-> **참조 문서:** `ARCHITECTURE.md` (§3.1, §4.13~4.15), `API_SPEC.md` (§5, §6), `DESIGN.md` (Portal Style Reference)
+> **참조 문서:** `ARCHITECTURE.md` (§3.1, §3.4.2, §4.13~4.15, §4.17), `API_SPEC.md` (§5, §6, §8.1), `DESIGN.md` (Portal Style Reference)
 > **베이스 자산:** `vnrps-template.zip` (사멜 직접 정리본, Lovable 생성)
 
 ---
@@ -42,6 +42,7 @@
    - 6.12 LLMSwitcher
    - 6.13 EpisodesBrowser / EpisodeCard (Should-Have)
    - 6.14 ConfirmDialog / Toast
+   - 6.15 GaugePanel (v0.1.5 신규)
 7. SSE 이벤트 ↔ 컴포넌트 매핑
 8. 인터랙션 패턴
 9. 접근성·키보드 단축키
@@ -715,6 +716,11 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 │ └──────────────┘ │
 │                  │
 ├──────────────────┤
+│ 📊 게이지 (v0.1.5)│  /play/:id 라우트에서만 렌더. §6.15 GaugePanel
+│  ┌──────────────┐│  - 호감도/굴복도 바 + 단계 뱃지
+│  │ GaugePanel   ││  - 접힘 모드: 아이콘 + popover
+│  └──────────────┘│  - 그 외 라우트(/, /story/:id 등)는 미렌더
+├──────────────────┤
 │ ✨ 새 스토리 탐색│  Footer, Link to /
 └──────────────────┘
        ◀  ← center-edge collapse toggle (우측 -3px floating)
@@ -1372,6 +1378,77 @@ type SettingsContextValue = {
 
 ---
 
+### 6.15 GaugePanel (v0.1.5 신규)
+
+**위치**: SessionSidebar의 하단 고정 슬롯 (사이드바 접힘 모드에서는 아이콘만 표시, 클릭 시 popover로 펼침). 응답 본문 내 info 블록 출력 패턴은 채택하지 않음 (몰입 저해 + 토큰 낭비 + 사용자 편집 충돌 가능성).
+
+**책임**: 호감도·굴복도 게이지 + 현재 단계 + 단계 허용/금지 표를 실시간 표시. ARCHITECTURE §3.4.2 / §4.17 게이지·단계 시스템의 사용자 가시성 단독 담당.
+
+**Props**
+```ts
+interface GaugePanelProps {
+  collapsed?: boolean;          // SessionSidebar 접힘 모드 여부
+}
+```
+
+캐릭터 상태(`GaugeCharacterState[]`)는 `useGauge()` Context hook으로 수신 (`frontend/src/contexts/GaugeContext.tsx`). Provider는 `__root.tsx`에서 트리 최상단에 마운트. 데이터 형태는 다음과 같다.
+
+```ts
+interface GaugeCharacterState {
+  character_id: string;       // 예: "lana"
+  display_name: string;       // 예: "라나"
+  affection: number;          // 0~100
+  submission: number;         // 0~100
+  stage: number;              // 0~5
+  stage_name: string;         // 예: "친밀"
+  allowed: string[];          // 현재 단계 허용 행동 (Phase 2 합성 시 채워짐)
+  forbidden: string[];        // 현재 단계 금지 행동 (Phase 2 합성 시 채워짐)
+}
+```
+
+**구조 (단일 캐릭터 기준, Phase 1 MVP)**
+```
+┌─ GaugePanel ──────────────────────┐
+│  라나                              │
+│  ┌─ 호감도 ─────────────┐         │
+│  │ ████████░░░░ 53/100  │ 💕      │
+│  └──────────────────────┘         │
+│  ┌─ 굴복도 ─────────────┐         │
+│  │ ███░░░░░░░░░ 15/100  │ 🔥      │
+│  └──────────────────────┘         │
+│  현재 단계: [4] 친밀               │
+│  ─────────────────────────         │
+│  허용 행동 ▾  (클릭 시 확장)        │
+│   • 가벼운 신체 접촉                │
+│   • 일상 대화·놀림                  │
+│  금지 행동 ▾                       │
+│   • 노골적 성적 행위               │
+└────────────────────────────────────┘
+```
+
+**상호작용**
+- 게이지 바: 단계 변경 시 부드러운 transition (200ms, `ease-out`)
+- 단계 변경 발생 시 단계 뱃지에 일시적 강조 펄스 (1회, 800ms)
+- 허용·금지 행동 토글 (`accordion`)은 기본 접힘. 사용자 클릭 시 확장
+- 접근성: `aria-live="polite"`로 게이지 변경 사실을 스크린 리더에 통보. 단계 변경은 `aria-live="assertive"` (단계 전환은 RP 진행에 중요한 사건)
+
+**디자인 토큰**
+- 호감도 바 색상: `var(--accent-affection)` (분홍 계열, styles.css)
+- 굴복도 바 색상: `var(--accent-submission)` (보라 계열, styles.css)
+- 단계 뱃지: 단계별 6색 계열 (낮은 단계 cool → 높은 단계 warm). styles.css에 `--stage-0` ~ `--stage-5` 정의
+
+**데이터 흐름**
+- 초기 로드 (v0.2.15 임시): `POST /memory/list(tier=relations)`로 `rel_gauge_<character>` 항목 추출 후 `summary` JSON 파싱 (API_SPEC §5.3 fallback). 단계 허용/금지(`allowed` / `forbidden`) 표는 빈 배열로 시작
+- 초기 로드 (Phase 2 목표): `GET /scene/state`가 `relations[]` + `stages` 합성 반환 (API_SPEC §5.2). 백엔드 `memory_repo.get_gauge_state()` + `story_loader.load_stages()` 결과를 한 번에 직렬화
+- 실시간 갱신: SSE `memory_updated.trigger="gauge_changed"` 수신 시 `gauge_state` 페이로드로 캐릭터 행 갱신 (§7.4 매핑)
+- 단계표 (`allowed` / `forbidden`): Phase 2에서 `GET /scene/state` 응답에 stages.yaml의 현재 단계 행 합성. v0.2.15는 fallback으로 빈 배열 표시 (게이지 바·단계 뱃지·단계명은 정상 동작)
+
+**다중 캐릭터 (Phase 2)**
+- 캐릭터별 카드를 세로 스택. 캐릭터 수가 늘어나면 사이드바 스크롤 영역에 편입
+- MVP는 단일 캐릭터(라나) 기준 단일 카드만 표시
+
+---
+
 
 ## 7. SSE 이벤트 ↔ 컴포넌트 매핑
 
@@ -1387,7 +1464,7 @@ API_SPEC.md §6.3의 SSE 이벤트 17종을 프론트 컴포넌트 동작에 매
 | `scene_image` | `image_b64` 또는 `image_url`, `placeholder_index`, `arrived_after_turn_complete` | SceneRenderer | `[IMG]` placeholder 위치에 인라인 삽입, fade-in |
 | `refusal_detected` | `retry_count`, `pattern_matched` | Play.tsx | retry≤1: Toast "응답 재시도 중...", retry>=2: turn_paused 후속 |
 | `suggestions` | `options: [...]` (3개), `tones: [...]` | SuggestionsBar | 옵션 3개 갱신, 토글 1 ON일 때만 표시 |
-| `memory_updated` | `tier`, `count`, `entry_ids` | MemoryEditor (열려 있을 때) | 해당 tier 새로고침 (열려 있지 않으면 무시) |
+| `memory_updated` | `tier`, `entry_id`, `action`, `title`, `trigger`, `gauge_state?` | trigger별 분기: `gauge_changed` → GaugePanel 갱신 (`gauge_state` 페이로드로 캐릭터 행 업데이트 + 단계 변경 시 펄스 강조). 그 외 trigger (`turn_window_threshold` / `time_advance_day` / `slot_overflow` / `user_edit` / `turn_edit` / `turn_delete`) → MemoryEditor (열려 있을 때 해당 tier 새로고침). 자세한 trigger 의미는 API_SPEC §6.3.7 참조 |
 | `token_usage` | `prompt_tokens`, `completion_tokens`, `cost_estimate` | DebugConsole | Token Usage 탭 누적 |
 | `turn_complete` | `turn_id`, `final_text`, `duration_ms` | Play.tsx | 로딩 해제, 입력창 활성, scroll to bottom, TurnMenu 활성 |
 
@@ -1649,6 +1726,27 @@ Tailwind 기본 브레이크포인트 사용:
 - 배경: QA 3차 라운드 3-2 (재생 도중 중지 UI 부재) 사용자 보고 → `useAudioQueue.stop()`은 이미 존재하지만 UI 미노출 → 듣기 버튼 토글화로 노출. SoT §6.4 ESC "음성 재생 중지" + §6.5 책임 "재생 중 다른 턴의 듣기 클릭 시 현재 재생 중지" 와 정합한 상태에서 라벨/아이콘만 SoT 명세 누락이었음
 
 **참조 API_SPEC 버전 갱신**: v0.2.13 → v0.2.14
+
+### v0.1.5 (2026-06-03) — 컴파일드 타워
+
+**§6.15 GaugePanel 컴포넌트 신규** (14종 → 15종):
+- 호감도·굴복도 게이지 + 현재 단계 뱃지 + 단계별 허용/금지 표 (accordion) 표시
+- SessionSidebar 하단 고정 슬롯에 마운트. /play/:id 라우트에서만 렌더. 접힘 모드에서는 아이콘 + popover
+- 응답 본문 내 info 블록 출력 패턴 미도입 (크랙 패턴 회피 — 몰입 저해 + 토큰 낭비 + 사용자 편집 충돌)
+- 다중 캐릭터(Phase 2) 대응 가능한 props 구조 (`characters: GaugeCharacter[]`)
+- 디자인 토큰 신규: `--accent-affection` (분홍), `--accent-submission` (보라), `--stage-0` ~ `--stage-5` (단계별 6색 계열, cool → warm)
+- 접근성: 게이지 변경 `aria-live="polite"`, 단계 전환 `aria-live="assertive"` + 800ms 펄스 강조
+
+**§6.2 SessionSidebar 통합 위치 명시**:
+- 구조 다이어그램에 GaugePanel 슬롯 추가 (Footer "새 스토리 탐색" 위)
+- /play/:id 라우트 외에서는 미렌더
+
+**§7.1 memory_updated 매핑 갱신**:
+- 페이로드 필드 확장: `tier`, `entry_id`, `action`, `title`, `trigger`, `gauge_state?` (API_SPEC §6.3.7 정합)
+- trigger별 분기: `gauge_changed` → GaugePanel 갱신, 그 외 → MemoryEditor 새로고침
+
+**참조 API_SPEC 버전 갱신**: v0.2.14 → v0.2.15
+**참조 ARCHITECTURE 버전 갱신**: v0.2.10 → v0.2.15
 
 ### 향후 변경 예정 (Phase 1 후반 ~ Should-Have)
 

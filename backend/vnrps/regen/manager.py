@@ -78,6 +78,8 @@ class RegenManager:
         active_provider: str,
         debug_enabled: bool,
         memory_ctx: dict,
+        gauge_state: dict | None = None,
+        stages_def: dict | None = None,
     ) -> None:
         """재생성 파이프라인 전체 실행.
 
@@ -92,6 +94,11 @@ class RegenManager:
             active_provider: "claude" | "gemini".
             debug_enabled: token_usage SSE 발화 여부.
             memory_ctx: build_memory_context 결과 (MemoryManager에서 미리 조립).
+            gauge_state: 현재 게이지 상태 (v0.2.15). 정적 빌더와 동일 인자로 전달해
+                [4] Relations/Goals 블록을 메인 턴과 동일하게 조립 → 캐시 일관성.
+                None이면 게이지 블록 생략. STATE_DELTA는 Regen에서 반영 X
+                (휘발성 후보 정책 — 선택본만 영속화 후 다음 메인 턴에 적용).
+            stages_def: stages.yaml 로드 결과 (v0.2.15). gauge_state와 페어.
         """
         started_at = datetime.now(timezone.utc)
         t0 = time.monotonic()
@@ -189,6 +196,8 @@ class RegenManager:
             current_turn_id=current_turn_id,
             image_enabled=image_enabled,
             suggestions_enabled=suggestions_enabled,
+            gauge_state=gauge_state,
+            stages_def=stages_def,
         )
         # 정적 prefix 마지막 블록에 cache_control 마커 부착 (deepcopy 반환)
         cached_prefix = attach_cache_control_to_last(static_blocks)

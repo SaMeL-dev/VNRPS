@@ -1,7 +1,7 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.14 (QA 3차 정합화 — 캐시 경로 표기 오기 정정 + ENABLE_PROMPT_CACHING 운영 토글 명세)
+> **Version:** 0.2.15 (컴파일드 타워 — 게이지·단계 시스템 도입 + STATE_DELTA 메타 태그 신설 + gauge_changed SSE trigger + Reasoning 템플릿 + Relations/Goals 블록 게이지·단계 주입 명세)
 > **Last Updated:** 2026-06-03
 > **참조 문서:** `ARCHITECTURE.md`
 
@@ -381,6 +381,11 @@ X-Story-Id: lana_default
 - `has_candidates: true`면 프론트가 `RegenCompareBar`를 활성화하고 `selected_candidate_id`로 현재 표시 후보 결정
 - `candidates[].text`는 메타 태그 제거된 정제본
 - 강제 새로고침 후에도 동일한 후보 풀 복원 가능
+
+**게이지·단계 초기 로드 (Phase 2 확장 예정, v0.2.15 메모)**
+- v0.2.15는 본 응답에 `relations[]` / `stages` 필드 미포함. 프론트 `GaugePanel`은 `POST /memory/list(tier=relations)` fallback으로 `rel_gauge_<character>` 항목을 추출하여 초기 게이지 값 로드 (§5.3)
+- Phase 2 목표: 본 응답에 `relations: Array<{character_id, display_name, gauge_state}>` + `stages: {current_level, allowed[], forbidden[]}` 합성 반환 (백엔드 `memory_repo.get_gauge_state()` + `story_loader.load_stages()` 결과 직렬화). 이때 fallback 경로 폐기
+- 실시간 갱신은 SSE `memory_updated.trigger="gauge_changed"`로 분기 처리 (§6.3.7)
 
 ---
 
@@ -999,7 +1004,7 @@ Regenerate 후보 풀에서 사용자가 후보를 선택. 즉시 정착하는 �
 | `patch.day` | int | ✗ | 시간축 수동 보정 |
 | `patch.time_of_day` | string | ✗ | 시간축 수동 보정 |
 
-**메타 태그 제거 검증**: `assistant_response`에 `[CREATE_IMG`, `[IMG]`, `[SUGGESTIONS` 패턴이 포함되어 있으면 `400 META_TAG_NOT_ALLOWED` 반환. 사용자에게는 정제본만 노출·수정 허용 원칙.
+**메타 태그 제거 검증 (v0.2.15 — 5종)**: `assistant_response`에 `[CREATE_IMG`, `[IMG]`, `[SUGGESTIONS`, `[TIME_ADVANCE`, `[STATE_DELTA` 패턴이 포함되어 있으면 `400 META_TAG_NOT_ALLOWED` 반환. 사용자에게는 정제본만 노출·수정 허용 원칙.
 
 #### 5.15.3 응답 (200)
 
@@ -1813,19 +1818,21 @@ retry: <optional_reconnect_ms>
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
-| `tier` | enum | 갱신된 계층 |
-| `entry_id` | string | 신규 또는 변경 엔트리 |
+| `tier` | enum | 갱신된 계층. 게이지 갱신 시 `"relations"` |
+| `entry_id` | string | 신규 또는 변경 엔트리. 게이지 갱신 시 `"rel_gauge_<character>"` 등 캐릭터별 키 |
 | `action` | enum | `"added"` \| `"updated"` \| `"promoted"` \| `"deleted"` |
-| `title` | string | 엔트리 title (UI 토스트 표시용) |
-| `trigger` | enum | `"turn_window_threshold"` \| `"time_advance_day"` \| `"slot_overflow"` \| `"user_edit"` \| `"turn_edit"` \| `"turn_delete"` |
+| `title` | string | 엔트리 title (UI 토스트 표시용). 게이지 갱신 시 `"<character> 호감도/굴복도 변경"` 형태 |
+| `trigger` | enum | `"turn_window_threshold"` \| `"time_advance_day"` \| `"slot_overflow"` \| `"user_edit"` \| `"turn_edit"` \| `"turn_delete"` \| `"gauge_changed"` |
+| `gauge_state` | object? | `trigger="gauge_changed"`일 때만 동봉. `{affection: int, submission: int, stage: int, delta: {affection: int, submission: int}}` |
 
-**trigger 의미 (v0.2.4 갱신, ARCHITECTURE §3.4.1 정합)**
+**trigger 의미 (v0.2.15 갱신, ARCHITECTURE §3.4.1 정합)**
 - `turn_window_threshold` — 5턴 임계 도달, short_term INSERT (`slot_type="turn_window"`)
 - `time_advance_day` — `[TIME_ADVANCE: day]` 감지, long_term 직행 INSERT (`slot_type="daily_summary"`)
 - `slot_overflow` — short_term 슬롯 임계 초과 → 가장 오래된 `turn_window`의 long_term 승격
 - `user_edit` — 사용자 메모리 직접 수정 (`POST /memory/edit`)
 - `turn_edit` — 사용자 턴 편집 → 영향받은 메모리 재요약
 - `turn_delete` — 사용자 턴 삭제 → 영향받은 메모리 재요약 또는 cascade purge
+- `gauge_changed` — `[STATE_DELTA]` 메타 태그 감지로 캐릭터 호감도·굴복도 게이지 변경 (v0.2.15 신규). `tier="relations"`, `gauge_state` 페이로드 동봉, UI GaugePanel 갱신 트리거. Forbidden 9는 신규 이벤트 추가 금지이며, 본 항목은 기존 `memory_updated` 이벤트의 `trigger` enum 확장이라 적용 X (CLAUDE.md §12 선례화)
 
 `promoted`는 short_term → long_term 승격 시. v0.2.4 이전 enum 값 `"scene_end_meta_tag"` / `"periodic"` 폐기 (전자는 trigger 1/2 분기로 대체, 후자는 5턴 임계가 의미 포괄).
 
@@ -2069,10 +2076,12 @@ async with client.messages.stream(
 **system 프롬프트 조립 순서**: §8 참조
 
 **응답 처리**:
-- 스트리밍 전체 수신 후 메타 태그 파싱
+- 스트리밍 전체 수신 후 메타 태그 파싱 (v0.2.15 — 5종)
 - `[CREATE_IMG: ...]` → 추출 후 ComfyUI 호출, 본문에서 제거
 - `[IMG]` → 위치 정보 보존, 본문 그대로 유지
 - `[SUGGESTIONS: |||...|||...|||...|||]` → 추출 후 분할, 본문에서 제거
+- `[TIME_ADVANCE: <unit>]` → 추출 후 Memory Manager 시그널 (day → Gemma 일일 요약 / morning|afternoon|evening|night → turns.time_of_day 갱신), 본문에서 제거
+- `[STATE_DELTA: affection=±N, submission=+N, ...]` (v0.2.15) → 추출 후 MemoryRepository `update_gauge_state` 호출 → `memory_updated` SSE (`trigger="gauge_changed"`) 송출, 본문에서 제거. 응답 정제본(`turns.assistant_response`)에 저장 X (메타 태그 누적 환각 방지). 형식 상세는 §8.1 [10] Output Order 참조
 
 **거부 감지**: §9 패턴 기반. 첫 200자 이내 매칭 시 거부로 판정.
 
@@ -2378,23 +2387,65 @@ ARCHITECTURE 3.3의 9단계를 그대로 반영. 시스템 프롬프트와 messa
     (페르소나 v0.2.1 부록 A의 Service Context + Hard Limits 블록 그대로)
 
 [2] 라나 페르소나 본문
-    (페르소나 v0.2.1 부록 A의 Character Personality부터 끝까지)
-    + 출력 규칙 보강:
+    (페르소나 v0.2.1 부록 A의 Character Personality부터 끝까지 +
+     v0.2.15 신규: User Character Boundary / Speaking Rules 8·9 / Character Mental Stability)
+    + 출력 규칙 보강 (v0.2.15 — 메타 태그 5종):
       - [CREATE_IMG: <english SDXL prompt>] 매 턴 첫 줄 출력 (image_enabled=true 시)
       - 본문 내 적절한 위치에 [IMG] 0~여러 개 삽입 (한 턴 다중 이미지 허용)
       - [SUGGESTIONS: |||옵션1|||옵션2|||옵션3|||] 응답 마지막에 출력 (suggestions_enabled=true 시)
         톤 분류: 1번 능청·여유 / 2번 도발·역공 / 3번 진중·감성
+      - [TIME_ADVANCE: <unit>] 조건 충족 시 응답 맨 마지막 줄 단독 출력 (PERSONA.md 가이드)
+      - [STATE_DELTA: affection=±N, submission=+M] 응답 맨 마지막 줄 단독 출력 (v0.2.15 신규).
+        ※ TIME_ADVANCE / STATE_DELTA 동시 출력 시 STATE_DELTA가 더 앞 줄.
 
-[3] Output Order (강력 통제)
-    1. First: [CREATE_IMG: ...]
-    2. Then: Full scene response (narration + dialogue) — 
+[3] Output Order (강력 통제, v0.2.15 Reasoning 템플릿 5단계)
+    응답 작성 전 다음 5단계를 내부적으로 거친 후 출력:
+    1. **State** — Relations/Goals에서 현재 게이지·단계·허용/금지 표 파악
+    2. **Personality Filter** — 페르소나 음색(메스가키 + Tsundere undertone)으로 응답 톤 결정
+    3. **Action Sequence** — 단발 반응 회피, "초기 반응 → 전환 → 후속 비트" 다단계 계획
+    4. **Draft** — [CREATE_IMG] → 본문(narration + dialogue, FULL natural length) → [SUGGESTIONS] 순으로 작성
+    5. **Update** — 본 턴의 사용자 행동이 §8.1 [4] 게이지 변동 트리거에 해당하면 [STATE_DELTA] 출력.
+        TIME_ADVANCE 조건 충족 시 그 다음 줄.
+    
+    출력 순서 (실제 라인):
+    1. First: [CREATE_IMG: ...] (image_enabled=true 시)
+    2. Then: Full scene response (narration + dialogue) —
        write with FULL natural length as if no suggestions exist.
        Do NOT shorten the main response to balance with suggestions.
-    3. Last: [SUGGESTIONS: ...]
+    3. Then: [SUGGESTIONS: ...] (suggestions_enabled=true 시)
        Suggestions are AUXILIARY, written AFTER main response is complete.
+    4. Then: [STATE_DELTA: ...] (v0.2.15, 게이지 변동 발생 턴에서만)
+    5. Last: [TIME_ADVANCE: ...] (조건 충족 턴에서만)
 
-[4] Relations / Goals
-    (메모리 매니저가 제공. 캐릭터 관계·정체성 카드)
+[4] Relations / Goals (v0.2.15 게이지·단계 주입 명세)
+    (메모리 매니저가 제공. 캐릭터 관계·정체성 카드 + 게이지 상태 + 현재 단계의 허용/금지)
+    
+    형식:
+    ```
+    [관계·목표]
+    <character>: <relationship_type> — <summary>
+    
+    [게이지 상태]
+    <character>: 호감도 <affection>/100, 굴복도 <submission>/100, 현재 단계 <stage> (<stage_name>)
+    
+    [현재 단계 허용 행동]
+    - <허용 항목 1>
+    - <허용 항목 2>
+    ...
+    
+    [현재 단계 금지 행동]
+    - <금지 항목 1>
+    - <금지 항목 2>
+    ...
+    
+    [게이지 변동 트리거] (LLM이 [STATE_DELTA] 출력 판단에 사용)
+    호감도 증가: <stages.yaml preferences.positive 목록>
+    호감도 감소: <stages.yaml preferences.negative 목록>
+    굴복도 상승: 사용자의 [성적 행동 / 지적 언행 / 정확한 반박 / 관심 표현 / 신체 접촉 / 질투] 행동
+    특수 변동: 격정 출력 턴은 호감도 ±5~10, 캐릭터 절정 시 굴복도 +10
+    ```
+    
+    출처: `stages.yaml` (스토리별 정의) + `relations` 테이블의 `summary` JSON `gauge_state` (영속 상태)
 
 [5] 현재 스토리 세계관
     (stories/{story_id}/worldbuilding.md 본문)
@@ -2424,6 +2475,11 @@ ARCHITECTURE 3.3의 9단계를 그대로 반영. 시스템 프롬프트와 messa
 
 \* [5] Worldbuilding은 정적이지만 SoT 순서상 [4] 뒤에 위치. 캐시 미적용. Phase 2 SoT 순서 재검토 시 정적 prefix로 이동 가능.
 
+**v0.2.15 변경 — [4] Relations / Goals 블록 확장 + [10] Output Order Reasoning 템플릿**:
+- [4] Relations / Goals 블록에 게이지 상태 + 현재 단계 허용/금지 + 게이지 변동 트리거 주입. 매 턴 변동(게이지 갱신) 영역이므로 동적 suffix 유지. 캐시 마커 X.
+- [10] Output Order에 Reasoning 5단계(State → Personality Filter → Action Sequence → Draft → Update) 추가. 출력 규칙(메타 태그 5종)도 동시 갱신. 캐시 마커 X (동적 suffix 마지막 유지).
+- 정적 prefix [1] Persona는 PERSONA.md 본문 갱신(User Character Boundary / Speaking Rules 8·9 / Character Mental Stability) 분량 증가하지만 4096 tokens 안정 도달 보장. PERSONA.md 본문 변경은 캐시 무효화 1회 발생 (운영 토글 `ENABLE_PROMPT_CACHING=true` 시점에서 1회 비용).
+
 **v0.2.13 변경 사유 (Output Order 동적 이동)**:
 - 사용자 (사멜) 실사용 패턴 검토 결과: image/suggestions 토글 변화 빈도가 매 턴 가능 (NSFW 진입 시 image OFF, 빠른 페이싱 시 image OFF, 추천답변 직접 타이핑 시 suggestions OFF 등). "토글 변경 빈도 낮음" 가정은 환각.
 - Output Order를 동적 suffix 마지막으로 이동 → 토글 변화 시 캐시 무효화 회피 + UX 자유 보장.
@@ -2448,7 +2504,7 @@ messages = [
 ]
 ```
 
-**중요**: Working Context의 assistant 응답은 메타 태그(`[CREATE_IMG]`, `[IMG]`, `[SUGGESTIONS]`) 제거된 정제본을 저장·재주입. 메타 태그 노이즈가 누적되면 모델이 흉내내며 환각 발생 가능.
+**중요 (v0.2.15)**: Working Context의 assistant 응답은 메타 태그 5종(`[CREATE_IMG]`, `[IMG]`, `[SUGGESTIONS]`, `[TIME_ADVANCE]`, `[STATE_DELTA]`) 제거된 정제본을 저장·재주입. 메타 태그 노이즈가 누적되면 모델이 흉내내며 환각 발생 가능. 특히 `[STATE_DELTA]`는 백엔드 게이지 갱신 신호 전용이라 LLM 컨텍스트로 재주입 절대 금지 (자기 추정으로 게이지를 임의 출력하는 환각 차단).
 
 단, `[IMG]` placeholder는 본문 흐름의 일부이므로 보존 여부 추가 검증 필요. 초기 구현은 제거, MVP 운영 중 라나 톤 일관성 모니터링.
 
@@ -2808,8 +2864,14 @@ class MemoryUpdatedPayload(BaseModel):
         "user_edit",
         "turn_edit",
         "turn_delete",
+        "gauge_changed",
     ]
     # v0.2.4 갱신: scene_end_meta_tag → turn_window_threshold / time_advance_day로 분기, periodic 폐기
+    # v0.2.15 갱신: gauge_changed trigger + gauge_state 페이로드 추가 (게이지·단계 시스템)
+    gauge_state: Optional[dict] = None
+    # v0.2.15: trigger="gauge_changed"일 때만 동봉.
+    # 형식: {affection: int, submission: int, stage: int, delta: {affection: int, submission: int}}
+    # 그 외 trigger에서는 None
 
 class TokenUsagePayload(BaseModel):
     input_tokens: int
@@ -3230,6 +3292,32 @@ class MemoryRepository:
         반환: {short_term: N, long_term: N, relations: N, goals: N}."""
         ...
 
+    # v0.2.15 신규: 게이지 상태 헬퍼 (Relations.summary JSON 안에 gauge_state 페이로드 박는 11-B 패턴).
+    # SQLite 스키마 변경 X — 기존 `relations.summary` Text 컬럼에 JSON 저장 (Forbidden 5 회피).
+    async def get_gauge_state(self, session_id: str, character: str) -> Optional[dict]:
+        """반환 형식:
+        {
+            "type": "gauge_state",
+            "character": "<character>",
+            "affection": int,   # 0~100
+            "submission": int,  # 0~100
+            "stage": int,       # 0~5 (stages.yaml submission_threshold 기반 계산)
+        }
+        entry_id 규칙: `rel_gauge_<character>` (예: `rel_gauge_lana`).
+        스토리 로드 시 stages.yaml의 initial 값으로 시드 INSERT.
+        """
+        ...
+
+    async def update_gauge_state(self, session_id: str, character: str,
+                                 delta_affection: int = 0,
+                                 delta_submission: int = 0,
+                                 stage_threshold_table: Optional[list[dict]] = None) -> dict:
+        """[STATE_DELTA] 메타 태그 파싱 결과로 호출. 변동량 적용 + 단계 재계산.
+        affection은 0~100 clamp, submission은 0~100 clamp (일방향 상승이지만 사용자 편집 가능성 대비 clamp 유지).
+        stage_threshold_table: stages.yaml 단계 임계값 (없으면 단계 갱신 생략).
+        반환: 갱신된 gauge_state 페이로드 + previous {affection, submission, stage}."""
+        ...
+
 
 # backend/vnrps/db/repositories/regen_repo.py (시그니처만)
 class RegenRepository:
@@ -3276,9 +3364,12 @@ class SchemaVersion(Base):
 | short_term | `st_` | `st_007` |
 | long_term | `lt_` | `lt_087` |
 | relations | `rel_` | `rel_lana_seungjun` |
+| relations (게이지, v0.2.15) | `rel_gauge_` | `rel_gauge_lana` |
 | goals | `goal_` | `goal_001` |
 
 `st_`, `lt_`, `goal_`은 zero-padded 3자리 시퀀스. `rel_`은 캐릭터 쌍 기반 명명.
+
+`rel_gauge_<character>` 변종 (v0.2.15 신규)은 §3.4.2 게이지·단계 시스템 영속화 전용. `relationship_type="gauge_state"` + `summary` 컬럼에 `{affection, submission, stage, last_updated_turn}` JSON 직렬화. SQLite 스키마 변경 없이 기존 `relations` 테이블 재사용 (11-B 패턴, Forbidden 5 회피). 상세는 §11.6 `MemoryRepository.get_gauge_state` / `update_gauge_state` 참조.
 
 `working_context`는 ID 없음 (turn_id 그대로 사용).
 
