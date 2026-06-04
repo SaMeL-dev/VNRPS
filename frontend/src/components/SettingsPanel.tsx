@@ -24,7 +24,7 @@ import { X, Volume2, Image as ImageIcon, MessageSquare,
          Cpu, Bug, Monitor, Trash2, ChevronDown, ChevronRight,
          TerminalSquare } from "lucide-react";
 import { useSettings } from "../contexts/SettingsContext";
-import type { ActiveProvider } from "../contexts/SettingsContext";
+import type { ActiveProvider, ClaudeModelId } from "../contexts/SettingsContext";
 import LLMSwitcher from "./LLMSwitcher";
 
 // ---- Props (UI_SPEC §6.10) ----
@@ -243,9 +243,14 @@ export default function SettingsPanel({
 
   // ---- LLM 전환 완료 ----
   const handleLlmSwitched = useCallback(
-    (newProvider: ActiveProvider) => {
-      // SettingsContext 낙관적 갱신 (patch는 이미 LLMSwitcher 내부에서 API 호출)
-      void patch({ activeProvider: newProvider });
+    (newProvider: ActiveProvider, newModel?: ClaudeModelId) => {
+      // SettingsContext 낙관적 갱신 (API 호출은 LLMSwitcher 내부에서 완료)
+      const delta: Parameters<typeof patch>[0] = { activeProvider: newProvider };
+      // 백엔드가 active_model을 응답에 포함한 경우만 갱신
+      if (newModel !== undefined) {
+        delta.claudeModel = newModel;
+      }
+      void patch(delta);
     },
     [patch]
   );
@@ -309,10 +314,16 @@ export default function SettingsPanel({
 
   if (!isOpen) return null;
 
+  // provider + model 조합 표기 (e.g. "Claude · Sonnet 4.6", "Gemini · 3.1 Pro")
+  const claudeModelShortName: Record<string, string> = {
+    "claude-opus-4-7": "Opus 4.7",
+    "claude-sonnet-4-5": "Sonnet 4.5",
+    "claude-sonnet-4-6": "Sonnet 4.6",
+  };
   const providerLabel =
     settings.activeProvider === "claude"
-      ? "Claude Opus 4.7"
-      : "Gemini 3.1 Pro";
+      ? `Claude · ${claudeModelShortName[settings.claudeModel] ?? settings.claudeModel}`
+      : "Gemini · 3.1 Pro";
 
   return (
     <>
@@ -624,6 +635,7 @@ export default function SettingsPanel({
         isOpen={llmSwitcherOpen}
         onClose={() => setLlmSwitcherOpen(false)}
         currentProvider={settings.activeProvider}
+        currentClaudeModel={settings.claudeModel}
         onSwitched={handleLlmSwitched}
         sessionId={settings.sessionId}
         storyId={settings.storyId}

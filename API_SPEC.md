@@ -639,10 +639,19 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 ```
 주석: "5턴 임계 도달 또는 `[TIME_ADVANCE: day]` 감지 시 자동 복귀."
 
+또는 Claude 모델만 교체 (v0.2.16 신규):
+```json
+{
+  "target_provider": "claude",
+  "target_model": "claude-sonnet-4-6"
+}
+```
+
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `target_provider` | enum | ✓ | `"claude"` \| `"gemini"` |
-| `scope` | enum | ✗ | `"permanent"`(기본) \| `"scene"` |
+| `target_model` | enum | ✗ | `"claude-opus-4-7"` \| `"claude-sonnet-4-5"` \| `"claude-sonnet-4-6"` (v0.2.16 신규). 미지정 시 현재 `llm.claude.model` 유지. `target_provider="gemini"`와 동시 지정 시 400 |
+| `scope` | enum | ✗ | `"permanent"`(기본) \| `"scene"`. `target_model` 지정 시 `scope`는 무시되고 항상 `permanent` 강제 (model 변경은 영구) |
 
 `scene`은 현재 씬 종료 시까지 전환 유지 (v0.2.4 갱신, 구 `single_turn` 폐기). 씬 종료 트리거는 ARCHITECTURE §3.4.1 정의 정합:
 - 5턴 임계 도달 (turn_window 생성 시점)
@@ -653,14 +662,24 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 #### 5.8.3 응답 (200)
 ```json
 {
-  "active_provider": "gemini",
+  "active_provider": "claude",
+  "active_model": "claude-sonnet-4-6",
   "scope": "permanent",
-  "switched_at": "2026-05-06T14:50:00+09:00"
+  "switched_at": "2026-06-05T14:50:00+09:00"
 }
 ```
 
-`scope: "permanent"`는 `config.yaml`의 `llm.active_provider`도 갱신.
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `active_provider` | enum | 전환 후 활성 provider |
+| `active_model` | enum | 전환 후 활성 Claude 모델 (v0.2.16 신규). `claude-opus-4-7` \| `claude-sonnet-4-5` \| `claude-sonnet-4-6`. provider=gemini인 경우에도 settings의 현재 Claude 모델 값을 echo |
+| `scope` | enum | 적용된 scope. model 변경 시 항상 `"permanent"` |
+| `switched_at` | datetime | 전환 시각 |
+
+`scope: "permanent"`는 `config.yaml`의 `llm.active_provider` / `llm.claude.model`도 갱신.
 `scope: "scene"`은 메모리 상태(`llm_adapter`의 `scope_state`)만 갱신, `config.yaml` 미수정. 씬 종료 시 원래 provider로 자동 복귀.
+
+**SSE 변경 없음**: 모델·provider 전환 상태는 본 엔드포인트 HTTP 응답으로만 노출. SSE 신규 이벤트 추가 X (Forbidden 9 준수).
 
 ---
 
@@ -1862,7 +1881,10 @@ retry: <optional_reconnect_ms>
 - 첫 호출: `cache_creation_tokens > 0`, `cache_read_tokens = 0`.
 - 두 번째 호출 이후 (TTL 내): `cache_read_tokens > 0`, `cache_creation_tokens = 0`.
 - Gemini 호출 시에는 두 필드 모두 0 (Gemini는 명시적 캐시 API 미지원).
-- Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. 정적 prefix가 4096 미만이면 `cache_control` 마커는 silently ignored되어 두 필드 모두 0으로 떨어짐.
+- 모델별 최소 캐시 블록 크기 (v0.2.16 갱신):
+  - `claude-opus-4-7`: 4096 tokens
+  - `claude-sonnet-4-5` / `claude-sonnet-4-6`: 1024 tokens
+- 정적 prefix가 위 임계 미만이면 `cache_control` 마커는 silently ignored되어 두 필드 모두 0으로 떨어짐.
 
 #### 6.3.9 `turn_complete`
 ```json
@@ -2120,7 +2142,10 @@ async with client.messages.stream(
 ```
 
 **제약**:
-- Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. 미만이면 `cache_control` 마커가 silently ignored됨.
+- 모델별 최소 캐시 블록 크기 (v0.2.16 갱신):
+  - `claude-opus-4-7`: 4096 tokens
+  - `claude-sonnet-4-5` / `claude-sonnet-4-6`: 1024 tokens
+- 미만이면 `cache_control` 마커가 silently ignored됨.
 - 비용 multiplier: cache write 2.00× (첫 턴 1회), cache read 0.10× (이후).
 - 캐시 무효화 케이스 (v0.2.13 갱신): PERSONA.md 본문 수정, 정적 prefix 구성/순서 변경, 1시간 이상 자리 비움. (구 "image/suggestions 토글 변화" 케이스는 v0.2.13에서 Output Order를 동적 suffix로 이동하여 해소.)
 - Gemini는 명시적 캐시 API 미지원 → 호출 시 content block 배열은 단일 문자열로 변환.
@@ -2883,8 +2908,9 @@ class TokenUsagePayload(BaseModel):
     # Gemini 호출 시에는 항상 0 (Gemini는 명시적 캐시 API 미지원).
     # cache_read_tokens: 캐시 적중분 (재사용된 입력 토큰, 비용 multiplier 0.10×).
     # cache_creation_tokens: 캐시 쓰기분 (첫 호출 또는 TTL 만료 후 재쓰기, multiplier 2.00×).
-    # Opus 4.7 최소 캐시 블록 크기 = 4096 tokens. 정적 prefix가 4096 미만이면
-    # cache_control 마커는 silently ignored되어 두 필드 모두 0으로 떨어짐.
+    # 모델별 최소 캐시 블록 크기 (v0.2.16): Opus 4.7 = 4096, Sonnet 4.5/4.6 = 1024.
+    # 정적 prefix가 모델별 임계 미만이면 cache_control 마커는 silently ignored되어
+    # 두 필드 모두 0으로 떨어짐.
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
 
@@ -2960,8 +2986,10 @@ class BranchFailedPayload(BaseModel):
 from pydantic import BaseModel
 from typing import Literal
 
+ClaudeModelId = Literal["claude-opus-4-7", "claude-sonnet-4-5", "claude-sonnet-4-6"]
+
 class ClaudeConfig(BaseModel):
-    model: str = "claude-opus-4-7"
+    model: ClaudeModelId = "claude-opus-4-7"
     api_key: str = ""
     temperature: float = 1.0
     max_tokens: int = 4096

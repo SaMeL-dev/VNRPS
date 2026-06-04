@@ -5,8 +5,19 @@ from typing import Literal
 from pydantic import BaseModel
 
 
+# 답변 LLM Claude 모델 식별자 (Dual-Auth + Sonnet plan, 2026-06-04 결정).
+# - Opus 4.7: 기본값. Phase 1 메인 모델.
+# - Sonnet 4.5/4.6: 비용 완화용 옵션. QA 단계 비용 부담 완화 목적.
+# dual-auth(OAuth) 경로는 6.15 dual-bucket billing 도입 이후 별도 작업으로 분리.
+ClaudeModelId = Literal[
+    "claude-opus-4-7",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-6",
+]
+
+
 class ClaudeConfig(BaseModel):
-    model: str = "claude-opus-4-7"
+    model: ClaudeModelId = "claude-opus-4-7"
     api_key: str = ""
     temperature: float = 1.0
     max_tokens: int = 4096
