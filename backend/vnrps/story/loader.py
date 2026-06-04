@@ -58,6 +58,56 @@ class StoryLoader:
         logger.debug("load_persona: path not found path=%s", path)
         return ""
 
+    def load_stages(self, story_id: str) -> dict[str, Any]:
+        """stages.yaml 로드 — v0.2.15 게이지·단계 시스템 정의 (ARCHITECTURE §3.4.2).
+
+        반환 구조:
+            {
+                "gauges": {
+                    "affection": {"initial": int, "min": int, "max": int, ...},
+                    "submission": {"initial": int, "min": int, "max": int, ...},
+                },
+                "preferences": {
+                    "positive": list[str],   # affection 증가 트리거 키워드
+                    "negative": list[str],   # affection 감소 트리거 키워드
+                },
+                "stages": [
+                    {"level": int, "name": str, "description": str,
+                     "submission_threshold": int,
+                     "allowed": list[str], "forbidden": list[str]},
+                    ...
+                ],
+            }
+
+        파일 부재·파싱 실패 → 빈 dict 반환 (게이지 시스템 비활성, graceful degradation).
+        호출자(orchestrator)는 빈 dict / 누락 필드를 안전하게 처리해야 한다.
+
+        캐싱은 본 메서드에서 수행하지 않음 — load_persona / load_meta 패턴과 동일.
+        호출 빈도가 매 턴 1회로 낮고, 운영 중 stages.yaml 핫스왑 가능성 보존.
+        """
+        path = self.story_path(story_id) / "stages.yaml"
+        if not path.exists():
+            logger.debug("load_stages: path not found path=%s", path)
+            return {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            logger.warning("load_stages: parse failed path=%s err=%s", path, exc)
+            return {}
+
+        if not isinstance(data, dict):
+            logger.warning("load_stages: root not dict path=%s", path)
+            return {}
+
+        logger.debug(
+            "load_stages: path=%s gauges=%d stages=%d",
+            path,
+            len(data.get("gauges") or {}),
+            len(data.get("stages") or []),
+        )
+        return data
+
     def get_opening_scene(self, story_id: str) -> Optional[str]:
         """meta.yaml의 opening_scene 텍스트."""
         meta = self.load_meta(story_id)

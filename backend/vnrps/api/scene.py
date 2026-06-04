@@ -214,6 +214,7 @@ async def post_scene_turn(
                     image_adapter=svc.image_adapter,
                     story_loader=svc.story_loader,
                     settings=settings,
+                    memory_repo=memory_repo,  # v0.2.15 게이지 시스템용
                 )
 
                 await orchestrator.process_turn(
@@ -361,6 +362,16 @@ async def post_scene_turn_regenerate(
                     working_context=working_context,
                 )
 
+                # v0.2.15: 게이지 상태 + stages.yaml 조회 (read-only).
+                # Regen은 휘발성 후보이므로 게이지 시드/갱신 없음. 메인 턴에서 이미 시드됨.
+                # gauge_state가 None이면 메인 턴이 아직 안 돌았거나 게이지 비활성 스토리.
+                stages_def = svc.story_loader.load_stages(ctx.story_id)
+                gauge_state = None
+                if stages_def and ctx.story_id == "lana_default":
+                    gauge_state = await memory_repo.get_gauge_state(
+                        ctx.session_id, "lana"
+                    )
+
                 regen_manager = RegenManager(
                     turns_repo=turns_repo,
                     regen_repo=regen_repo,
@@ -382,6 +393,8 @@ async def post_scene_turn_regenerate(
                     active_provider=active_provider,
                     debug_enabled=settings.debug.enabled,
                     memory_ctx=memory_ctx,
+                    gauge_state=gauge_state,
+                    stages_def=stages_def,
                 )
 
                 await db.commit()

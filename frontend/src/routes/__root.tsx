@@ -25,6 +25,7 @@ import { useEffect } from "react";
 import { Toaster } from "sonner";
 import { SettingsProvider, useSettings } from "../contexts/SettingsContext";
 import { SidebarProvider, useSidebar } from "../contexts/SidebarContext";
+import { GaugeProvider } from "../contexts/GaugeContext";
 import SessionSidebar from "../components/SessionSidebar";
 import SiteHeader from "../components/SiteHeader";
 
@@ -79,14 +80,17 @@ function RootComponent() {
     <SettingsProvider>
       {/* GET /settings 초기 hydration (API_SPEC §5.10.1) */}
       <SettingsHydrator />
-      <SidebarProvider>
-        {/* 2-column 레이아웃: SessionSidebar(fixed, z-40) + 컨텐츠 영역 (UI_SPEC §4.1) */}
-        {/* API 결합 완료 (11단계-A): sessions prop 제거, 내부 GET /sessions fetch */}
-        <SessionSidebar />
+      {/* GaugeProvider: 게이지·단계 전역 상태 (UI_SPEC §6.15, v0.1.5) */}
+      <GaugeProvider>
+        <SidebarProvider>
+          {/* 2-column 레이아웃: SessionSidebar(fixed, z-40) + 컨텐츠 영역 (UI_SPEC §4.1) */}
+          {/* API 결합 완료 (11단계-A): sessions prop 제거, 내부 GET /sessions fetch */}
+          <SessionSidebar />
 
-        {/* 우측 컨텐츠 영역: SidebarProvider 내부에서 collapsed 상태 동기화 */}
-        <ContentArea hideSiteHeader={hideSiteHeader} />
-      </SidebarProvider>
+          {/* 우측 컨텐츠 영역: SidebarProvider 내부에서 collapsed 상태 동기화 */}
+          <ContentArea hideSiteHeader={hideSiteHeader} />
+        </SidebarProvider>
+      </GaugeProvider>
 
       {/* Sonner Toast 글로벌 마운트 (z-70, UI_SPEC §4.1 + §6.14 우측 하단 Sonner 기본) */}
       <Toaster

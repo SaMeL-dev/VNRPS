@@ -32,6 +32,16 @@
     --radius-card: 16px;
     --radius-image: 22px;
 
+    /* 게이지·단계 시스템 토큰 (UI_SPEC §6.15, v0.1.5) */
+    --accent-affection: #ff6b9d;          /* 호감도 — 분홍 계열 */
+    --accent-submission: #9b5de5;         /* 굴복도 — 보라 계열 */
+    --stage-0: #8cc2ff;                   /* 0단계: cool blue */
+    --stage-1: #5e9fff;                   /* 1단계: blue */
+    --stage-2: #4caf7d;                   /* 2단계: teal-green */
+    --stage-3: #f0a500;                   /* 3단계: amber */
+    --stage-4: #ff7043;                   /* 4단계: orange */
+    --stage-5: #e53935;                   /* 5단계: warm red */
+
     /* 그림자 */
     --shadow-bubble: rgba(0, 0, 0, 0.03) 0px 0.6px 2.3px -0.4px,
       rgba(0, 0, 0, 0.04) 0px 2.3px 8.7px -0.8px,
@@ -201,4 +211,20 @@
 
 .animate-fade-in {
   animation: fade-in 0.3s ease-out forwards;
+}
+
+/* ================================================
+   게이지 단계 전환 펄스 (UI_SPEC §6.15)
+   단계 변경 시 뱃지 1회 800ms 강조
+   ================================================ */
+
+@keyframes stage-pulse {
+  0%   { transform: scale(1);    opacity: 1; }
+  20%  { transform: scale(1.18); opacity: 0.85; }
+  60%  { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1);    opacity: 1; }
+}
+
+.animate-stage-pulse {
+  animation: stage-pulse 0.8s ease-out 1 forwards;
 }

@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -6,6 +7,8 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vnrps.db.models import Goal, LongTermMemory, Relation, ShortTermMemory
+
+logger = logging.getLogger(__name__)
 
 _TIER_MODEL = {
     "short_term": ShortTermMemory,
@@ -322,6 +325,192 @@ class MemoryRepository:
 
         return counts
 
+    # ── v0.2.15 게이지 상태 헬퍼 (Relations.summary JSON 패턴, Forbidden 5 회피) ──
+
+    async def get_gauge_state(
+        self, session_id: str, character: str
+    ) -> Optional[dict]:
+        """호감도·굴복도 게이지 현재 상태 조회.
+
+        entry_id 규칙: `rel_gauge_<character>` (예: `rel_gauge_lana`).
+        relations 테이블의 summary Text 컬럼에 JSON 직렬화된 gauge_state 페이로드 저장.
+        행 없음 → None 반환 (시드 INSERT는 스토리 로드 흐름에서 처리).
+        JSON 파싱 실패 또는 type 불일치 → None 반환 + WARNING 로깅.
+
+        Returns:
+            {
+                "type": "gauge_state",
+                "character": "<character>",
+                "affection": int,   # 0~100
+                "submission": int,  # 0~100
+                "stage": int,       # 0~5
+            }
+            또는 None.
+        """
+        entry_id = f"rel_gauge_{character}"
+        stmt = select(Relation).where(
+            Relation.entry_id == entry_id,
+            Relation.session_id == session_id,
+        )
+        result = await self._session.execute(stmt)
+        row = result.scalar_one_or_none()
+
+        if row is None:
+            return None
+
+        try:
+            parsed = json.loads(row.summary)
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.warning(
+                "get_gauge_state: summary JSON 파싱 실패 "
+                "(entry_id=%s, session_id=%s): %s",
+                entry_id,
+                session_id,
+                e,
+            )
+            return None
+
+        if parsed.get("type") != "gauge_state":
+            logger.warning(
+                "get_gauge_state: type 불일치 (entry_id=%s, type=%s) → None 반환",
+                entry_id,
+                parsed.get("type"),
+            )
+            return None
+
+        return {
+            "type": "gauge_state",
+            "character": character,
+            "affection": int(parsed.get("affection", 0)),
+            "submission": int(parsed.get("submission", 0)),
+            "stage": int(parsed.get("stage", 0)),
+        }
+
+    async def update_gauge_state(
+        self,
+        session_id: str,
+        character: str,
+        delta_affection: int = 0,
+        delta_submission: int = 0,
+        stage_threshold_table: Optional[list[dict]] = None,
+    ) -> dict:
+        """[STATE_DELTA] 메타 태그 파싱 결과로 게이지 변동량 적용.
+
+        - 기존 행 없으면 affection=0, submission=0, stage=0 기본값으로 INSERT.
+        - affection: clamp(현재 + delta_affection, 0, 100).
+        - submission: clamp(현재 + delta_submission, 0, 100).
+        - stage_threshold_table 제공 시 새 submission 값으로 단계 재계산:
+            각 항목 {level: int, submission_threshold: int}.
+            새 stage = 새 submission 이하 최대 submission_threshold 보유 level.
+        - edited_by_user = False (시스템 변동).
+        - relations.relationship_type = "gauge_state" (gauge 전용 구분자).
+
+        Args:
+            session_id: 세션 식별자.
+            character: 캐릭터 식별자 (예: "lana").
+            delta_affection: 호감도 변동량 (양수·음수 모두 허용).
+            delta_submission: 굴복도 변동량 (ARCHITECTURE §3.4.2 — 일반 +1~4, 특수 +10).
+            stage_threshold_table: stages.yaml의 stages 배열 dict 리스트.
+                                   None이면 단계 갱신 생략 (현재 stage 유지).
+
+        Returns:
+            {
+                "type": "gauge_state",
+                "character": "<character>",
+                "affection": int,
+                "submission": int,
+                "stage": int,
+                "previous": {"affection": int, "submission": int, "stage": int},
+            }
+        """
+        entry_id = f"rel_gauge_{character}"
+        now = datetime.utcnow()
+
+        # 현재 상태 조회
+        existing = await self.get_gauge_state(session_id, character)
+
+        if existing is None:
+            # 행 자체가 없거나 파싱 불가 → 기본값으로 재출발
+            prev_affection = 0
+            prev_submission = 0
+            prev_stage = 0
+        else:
+            prev_affection = existing["affection"]
+            prev_submission = existing["submission"]
+            prev_stage = existing["stage"]
+
+        # 변동량 적용 + clamp
+        new_affection = max(0, min(100, prev_affection + delta_affection))
+        new_submission = max(0, min(100, prev_submission + delta_submission))
+
+        # 단계 재계산
+        if stage_threshold_table is not None:
+            new_stage = _calc_stage(new_submission, stage_threshold_table)
+        else:
+            new_stage = prev_stage
+
+        summary_payload = json.dumps(
+            {
+                "type": "gauge_state",
+                "character": character,
+                "affection": new_affection,
+                "submission": new_submission,
+                "stage": new_stage,
+            },
+            ensure_ascii=False,
+        )
+
+        # DB 행 존재 여부 재확인 (get_gauge_state가 None이어도 행은 있을 수 있음 — 파싱 실패 케이스)
+        check_stmt = select(Relation).where(
+            Relation.entry_id == entry_id,
+            Relation.session_id == session_id,
+        )
+        check_result = await self._session.execute(check_stmt)
+        row = check_result.scalar_one_or_none()
+
+        if row is None:
+            # 신규 INSERT
+            new_row = Relation(
+                entry_id=entry_id,
+                session_id=session_id,
+                character=character,
+                relationship_type="gauge_state",
+                summary=summary_payload,
+                created_at=now,
+                updated_at=now,
+                edited_by_user=False,
+            )
+            self._session.add(new_row)
+            await self._session.flush()
+        else:
+            # 기존 행 UPDATE
+            stmt = (
+                update(Relation)
+                .where(
+                    Relation.entry_id == entry_id,
+                    Relation.session_id == session_id,
+                )
+                .values(
+                    summary=summary_payload,
+                    updated_at=now,
+                    edited_by_user=False,
+                )
+            )
+            await self._session.execute(stmt)
+
+        return {
+            "type": "gauge_state",
+            "character": character,
+            "affection": new_affection,
+            "submission": new_submission,
+            "stage": new_stage,
+            "previous": {
+                "affection": prev_affection,
+                "submission": prev_submission,
+                "stage": prev_stage,
+            },
+        }
+
     # ── internal helpers ──
 
     @staticmethod
@@ -425,3 +614,41 @@ class MemoryRepository:
                 "updated_at": row.updated_at,
                 "edited_by_user": row.edited_by_user,
             }
+
+
+# ── 모듈 레벨 순수 함수 ──
+
+def _calc_stage(submission: int, stage_threshold_table: list[dict]) -> int:
+    """굴복도 값으로 단계(0~5) 재계산.
+
+    stage_threshold_table 형식:
+        [{"level": 0, "submission_threshold": 0},
+         {"level": 1, "submission_threshold": 20},
+         ...
+         {"level": 5, "submission_threshold": 90}]
+
+    규칙: submission 이하 최대 submission_threshold 보유 level 반환.
+    테이블이 비어 있거나 매칭 단계 없으면 0 반환.
+
+    Args:
+        submission: 갱신 후 굴복도 값 (0~100).
+        stage_threshold_table: stages.yaml의 stages 배열 dict 리스트.
+
+    Returns:
+        새 stage int (0~5).
+    """
+    best_level = 0
+    best_threshold = -1
+
+    for entry in stage_threshold_table:
+        try:
+            level = int(entry["level"])
+            threshold = int(entry["submission_threshold"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        if threshold <= submission and threshold > best_threshold:
+            best_threshold = threshold
+            best_level = level
+
+    return best_level

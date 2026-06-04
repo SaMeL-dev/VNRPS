@@ -1,8 +1,8 @@
 # VNRPS Architecture
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.10 (Gemma 4 트리거 명세화 + 메타 태그 4종 확장 + scope=scene 결박 + SoT 정합 추가 정정)
-> **Last Updated:** 2026-05-22
+> **Version:** 0.2.15 (컴파일드 타워 — 게이지·단계 시스템 도입 + STATE_DELTA 메타 태그 신설(4종→5종) + Character Mental Stability + User Character Boundary 안전장치)
+> **Last Updated:** 2026-06-03
 > **Status:** Architecture Draft (Phase 1: 라나 단일 캐릭터 MVP)
 
 ---
@@ -571,6 +571,42 @@ class MemoryEntry:
 - `summary` JSON 필드 안에 `"slot_type": "turn_window" | "daily_summary"` 키 박음
 - memory_repo의 조회 메서드가 JSON 필드 파싱하여 분기
 
+### 3.4.2 게이지·단계 시스템 — [STATE_DELTA] 트리거 (v0.2.15 신규)
+
+크랙 벤치마크에서 도입한 호감도·굴복도 게이지 + 6단계 허용/금지 시스템. 모든 스토리 장르(SFW 일상·이세계물·무협·조교물 등)에 적용 가능한 표준화 구조.
+
+**게이지 정의 (모든 스토리 공통)**
+| 게이지 | 방향 | 범위 | 변동 폭 (일반) | 변동 폭 (특수) |
+|---|---|---|---|---|
+| `affection` (호감도) | 양방향 | 0~100 | ±1~3 (페르소나 선호/불호 기반) | ±5~10 (캐릭터 격정 출력 턴) |
+| `submission` (굴복도) | 일방향 + (사용자 편집은 양방향) | 0~100 | +1~4 (성적 행동 / 지적 언행 / 정확한 반박 / 관심 표현 / 신체 접촉 / 질투) | +10 (캐릭터 절정) |
+
+**6단계 (0~5) 정의**
+- 굴복도 임계값에 매핑 (스토리별 정의, `stages.yaml`)
+- 각 단계마다 **허용 행동 목록 + 금지 행동 목록** 정의
+- 매 턴 현재 단계의 허용/금지만 시스템 프롬프트 [4] Relations / Goals 블록에 주입
+- 단계 정보는 UI GaugePanel에서 사용자에게 표시 (응답 본문 내 info 블록 출력 X — 크랙의 info 블록 패턴 미도입)
+
+**[STATE_DELTA] 트리거 흐름**
+1. LLM이 응답 마지막에 `[STATE_DELTA: affection=±N, submission=+M]` 출력
+   - 응답 직전 [4] Relations / Goals 블록에서 게이지 변동 트리거 표를 참조해 판단
+   - 변동 없으면 미출력 (조건 모호 시 침묵이 환각보다 안전 — TIME_ADVANCE와 동일 철학)
+2. `backend/vnrps/parser.py`가 정규식으로 추출 후 본문에서 제거
+3. `MemoryRepository.update_gauge_state(session_id, character, delta_affection, delta_submission, stage_threshold_table)` 호출
+   - `relations` 테이블의 `summary` JSON 안에 `gauge_state` 페이로드 저장 (`entry_id = "rel_gauge_<character>"`)
+   - SQLite 스키마 변경 없음 (Forbidden 5 회피, 11-B 패턴)
+4. 단계 재계산: `submission` 임계값 비교로 0~5 결정
+5. SSE `memory_updated` 이벤트 송출 (`trigger="gauge_changed"`, `gauge_state` 페이로드 동봉)
+6. 프론트 `GaugePanel` 컴포넌트 실시간 갱신 (호감도 바 / 굴복도 바 / 단계 뱃지 / 허용·금지 토글)
+
+**게이지 초기값 시드**
+- 세션 생성 시 `stages.yaml.gauges.<gauge>.initial` 값으로 시드 INSERT
+- 기존 `stories/{story}/characters/<char>_state.yaml`의 `relations` 시드값(affection/trust/arousal)은 게이지 시스템 전환 이후 `affection`만 정합 사용. `trust`/`arousal`은 stages.yaml 스토리별 추가 게이지로 확장 가능 (Phase 2)
+
+**스토리 제작자 자유도**
+- 표준화: 게이지 종류 2종, 단계 개수 6단계, 변동량 범위(일반/특수)
+- 스토리별 정의: 단계 임계값, 단계별 허용/금지 표, 페르소나 선호/불호 키워드, 변동량 가중치
+
 ### 3.5 TTS Dispatcher
 
 **호출 파라미터 (확정)**
@@ -676,6 +712,7 @@ stories/
 │   ├── persona.yaml           # 라나 페르소나 (PERSONA.md 본체 + 스토리별 오버라이드, .gitignore)
 │   ├── worldbuilding.md       # 세계관·배경 설정
 │   ├── user_note.md           # 사용자 작성 LLM 지침 (1500자, Should-Have)
+│   ├── stages.yaml            # v0.2.15 신규: 게이지·6단계·허용/금지·선호/불호 정의 (§3.4.2, §4.17)
 │   ├── characters/
 │   │   └── lana_state.yaml    # 캐릭터 동적 상태 초기값
 │   ├── scenes/
@@ -1215,6 +1252,54 @@ PRAGMA synchronous = NORMAL;
 
 **테이블 스키마는 API_SPEC §11에서 pydantic 모델로 1:1 매핑** (v0.2.0 패치 후).
 
+### 4.17 게이지·단계 시스템 (v0.2.15 신규)
+
+**결정:** 크랙(crack.wrtn.ai) LLM Thinking 유출본 분석에서 추출한 호감도·굴복도 게이지 + 6단계 허용/금지 시스템을 모든 스토리에 적용 가능한 표준화 구조로 도입.
+
+**판단 근거**
+- 크랙은 게이지를 LLM 응답 내 info 블록(`호감도: 53%❤️ / 굴복도: [15/100]/4단계`)으로 self-track. VNRPS는 백엔드 영속화 + 매 턴 시스템 프롬프트 [4] 블록 주입으로 LLM 자기 추적 부담 면제 → 토큰 절감 + UI 가시성 분리.
+- 게이지 변동량 가중치를 LLM 메타 태그 `[STATE_DELTA]`로 받음 → 스토리 제작자가 `stages.yaml`에서 단계 임계값·허용/금지·선호·불호 키워드 정의 가능 (SFW 일상물부터 NSFW 조교물까지 동일 골격).
+- info 블록 출력 패턴 미도입 (몰입 저해 + 토큰 낭비 + 사용자 편집 충돌 가능성 — UI 사이드 패널이 대체).
+
+**판단 근거 (info 블록 미도입 비교)**
+| 크랙 info 블록 역할 | VNRPS 대체 메커니즘 |
+|---|---|
+| 시간/요일 anchor (LLM 시간 인지) | `turns.day` / `time_of_day` 백엔드 자동 부여 (§3.4) — LLM 시간 인지 책임 면제 |
+| 게이지 상태 self-tracking | Relations.summary JSON 영속화 + [4] Relations / Goals 블록 매 턴 주입 |
+| 다중 캐릭터 컨텍스트 동기화 | Relations 행이 캐릭터별 분리 |
+| 사용자 가시성 (게이지 + 단계 + 허용/금지) | UI GaugePanel 사이드 패널 |
+| 출력 형식 강제 | `[10] Output Order` Reasoning 5단계 + Speaking Rules가 통제 |
+
+**스토리별 자유도 보장**
+- 표준화 영역: 게이지 종류 2종(호감도/굴복도), 단계 개수 6단계(0~5), 변동량 범위(일반/특수)
+- 스토리별 정의: `stages.yaml`로 단계 임계값, 단계별 허용/금지 표, 페르소나 선호/불호 키워드 정의
+
+상세 트리거 흐름은 §3.4.2 참조. 데이터 스키마는 API_SPEC §11.6 `MemoryRepository.get_gauge_state` / `update_gauge_state` 참조.
+
+### 4.18 안전장치 — User Character Boundary + Character Mental Stability (v0.2.15 신규)
+
+**결정:** 모든 캐릭터 페르소나에 두 가지 안전장치 룰을 공통 도입. 모든 스토리 적용.
+
+**1. User Character Boundary**
+- 캐릭터는 사용자 캐릭터('오빠' 등)의 행동·발화·감정·내면 묘사를 예측 출력하지 않음
+- 캐릭터의 발화·서술·환경 인식만 출력
+- 사용자 행동에 대한 반응(표정·추측)은 가능하지만 직접 묘사는 금지
+- 근거: 크랙 유출본 끝의 `[//]: # (Never describe the 승준 actions, dialogues, or feelings predictively.)` 안전장치와 정합. RP 게임의 사용자 자율성 보호 + LLM 환각 차단.
+
+**2. Character Mental Stability**
+- 모든 캐릭터는 기본적으로 강한 멘탈을 보유. 극도의 절망·멘헤라·자해 충동 진입 차단.
+- Breaking Points 발화는 일시적 가면 균열. 영구적 멘탈 붕괴는 발생하지 않음.
+- 사용자가 단계별 금지 행동을 위반하더라도 사용자 사과 시 캐릭터는 뒤끝 없이 용서.
+- 갈등은 짧고 회복 가능한 형태로만 표현. 장기간 우울·트라우마는 스토리 명시 트리거 시에만.
+- 근거: 크랙의 "강한 멘탈 + 사과 한 마디 용서" 룰. LLM 감정 극대화·설정 과몰입 차단 → 장기 세션 안정성 확보.
+
+**적용 위치**
+- PERSONA.md 본체에 두 룰 신규 섹션 추가 (v0.2.15)
+- `stories/lana_default/persona.yaml`은 PERSONA.md 본문 동기화
+- 캐릭터별 차별화 가능 시점(`balancing_character` 에이전트 분화)에서 strict/lenient 분기 검토 가능. MVP는 공통 적용.
+
+상세 본문은 PERSONA.md 참조. 부록 A.6 (페르소나 변경 이력) 참조.
+
 ---
 
 ## 5. 폴더 구조
@@ -1357,6 +1442,7 @@ VNRPS/
 │       ├── persona.yaml
 │       ├── worldbuilding.md
 │       ├── user_note.md
+│       ├── stages.yaml                     # v0.2.15 신규: 게이지·6단계·허용/금지·선호/불호 (§3.4.2)
 │       ├── characters/
 │       ├── scenes/
 │       ├── users/                          # v0.2.3 신규: 사용자별 진행 격리
@@ -1550,13 +1636,15 @@ C:/LocalAI/
 
 페르소나 본체는 비공개지만 다음 메타 정보는 본 ARCHITECTURE에 남겨도 무방:
 
-- **버전**: v0.2.2
-- **분량**: 약 230줄 (yaml 블록 기준, v0.2.1에서 21% 압축 적용)
-- **시스템 프롬프트 토큰 비중**: 매 턴 약 18~22%
-- **출력 규칙**: `[CREATE_IMG]` / `[IMG]` / `[SUGGESTIONS]` 메타 태그 3종 (§4.10, §4.11 참조)
-- **Output Order**: 1. [CREATE_IMG] → 2. 본문 (나레이션 + 대사 + [IMG]) → 3. [SUGGESTIONS]
+- **버전**: v0.2.3 (v0.2.15 패치 — User Character Boundary + Speaking Rules 8/9 + Character Mental Stability 추가)
+- **분량**: 약 270줄 (yaml 블록 기준)
+- **시스템 프롬프트 토큰 비중**: 매 턴 약 20~24% (v0.2.15에서 안전장치 3섹션 추가 후 소폭 증가)
+- **출력 규칙**: `[CREATE_IMG]` / `[IMG]` / `[SUGGESTIONS]` / `[TIME_ADVANCE]` / `[STATE_DELTA]` 메타 태그 5종 (§3.4.1, §3.4.2, §4.10, §4.11, §4.17 참조)
+- **Output Order**: §8.1 [10] 동적 suffix. 1. [CREATE_IMG] → 2. 본문 (나레이션 + 대사 + [IMG]) → 3. [SUGGESTIONS] → 4. [STATE_DELTA] → 5. [TIME_ADVANCE]
+- **Reasoning 템플릿** (v0.2.15): State → Personality Filter → Action Sequence → Draft → Update 5단계
 - **TTS 부호 규칙**: GPT-SoVITS cut1 호환 (§4.4 참조)
 - **NSFW 정책**: Hard Limits 6줄 + Insult Scope + 무너짐 트리거 (§4.9 참조)
+- **안전장치 (v0.2.15)**: User Character Boundary (사용자 캐릭터 행동 묘사 금지) + Character Mental Stability (강한 멘탈, 사과 시 용서, 영구 멘탈 붕괴 차단) — §4.18 참조
 
 ### A.4 페르소나 변경 권한
 
@@ -1574,6 +1662,7 @@ PERSONA.md 자체가 .gitignore되므로 변경 이력은 본 부록에 누적.
 | 2026-05-04 | 0.2.0 | Service Context + Hard Limits 6줄 + 무너짐 트리거 + Insult Scope 추가. SCENE_CHANGE 메타 태그 규칙 신설 (177줄) |
 | 2026-05-05 | 0.2.1 | 다이얼로그 큰따옴표 적용 (TTS 청취 검증 통과). Ending Suffix 규칙 완전 삭제. Role Definition 갱신: AI VTuber → early twenties Mesugaki. 1순위 압축 (177→141줄, 21% 감량) |
 | 2026-05-06 | 0.2.2 | Output Order 섹션 추가. `[SCENE_CHANGE]` → `[CREATE_IMG]` 메타 태그 교체. `[IMG]` placeholder + `[SUGGESTIONS]` 출력 규칙 추가. Few-shot 예시 3개 갱신 |
+| 2026-06-03 | 0.2.3 | **컴파일드 타워 (v0.2.15 ARCHITECTURE 패치 동반)**: [User Character Boundary] 신규 섹션 (사용자 캐릭터 행동·발화·감정 묘사 금지). [Speaking Rules 8 Personality Filter Pass + 9 Action Beat Planning] 신규. [Character Mental Stability] 신규 섹션 (강한 멘탈 + 사과 시 용서 + 영구 멘탈 붕괴 차단). 출력 규칙에 `[STATE_DELTA]` 추가 (메타 태그 4종→5종). Output Order는 §8.1 [10]의 동적 suffix Reasoning 5단계로 통합 |
 
 ---
 
@@ -1592,4 +1681,5 @@ PERSONA.md 자체가 .gitignore되므로 변경 이력은 본 부록에 누적.
 | 2026-05-20 | 0.2.7 | **§5.1 frontend 폴더 트리 정합화** (compliance-agent 자동 수정 항목 인계):<br>**신규 폴더·파일 반영** (PR #3 8단계 + PR #4 SoT 정합화 산출물):<br>- `src/routes/` — UI_SPEC §4.2 파일 기반 라우팅 (`__root.tsx`, `index.tsx`, `story.$id.tsx`, `play.$id.tsx`)<br>- `src/data/` — UI_SPEC §4.3·§4.4 MVP 정적 mock (`mockSessions.ts`, `stories.ts`)<br>- `src/styles.css` — UI_SPEC §3.1 디자인 토큰 1차 SoT (구 `index.css` 리네임)<br>- `src/routeTree.gen.ts` — vite 플러그인 자동 생성 (`.gitignore` 추적 차단)<br>- `components/SiteHeader.tsx` — UI_SPEC §6.1 글로벌 내비게이션 바<br>- `components/SessionSidebar.tsx` — UI_SPEC §6.2 좌측 세션 사이드바<br>**기존 항목 갱신 표기**:<br>- `App.tsx` — RouterProvider 단일 슬림화 (코드 기반 라우팅 제거)<br>- `vite.config.ts` — `@tanstack/router-vite-plugin` (`tanstackRouterGenerator`) 등록<br>**SiteHeader 글로벌 마운트 결정** (compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>- `__root.tsx`에 글로벌 마운트 + `/play/*` 라우트는 `useRouterState` pathname 매치로 hidden (Play는 자체 Story Head Bar 사용)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
 | 2026-05-22 | 0.2.8 | **§5.1 backend 폴더 트리 정합화** (9단계-A compliance-agent 사용자 결정 항목 → 옵션 A 채택):<br>**신규 항목 반영** (9단계-A Regenerate / Turn Edit / Branch 산출물):<br>- `backend/vnrps/api/` — FastAPI 라우터 분할 폴더 (실구현 정합화)<br>  - `deps.py` — 의존성 주입 (RequestContext, get_services)<br>  - `scene.py` — `/scene/*` (turn, state, regenerate, regenerate/select, branch)<br>  - `turn.py` — `/turn/edit`, `/turn/delete` (v0.2.8 신규 라우터)<br>  - `memory.py` — `/memory/*`<br>**기존 항목 정정**:<br>- `schemas/regen.py` 제거 — 실구현은 `schemas/turn.py`에 통합(Turn 도메인 응집성 우선)<br>- `schemas/turn.py` v0.2.8 갱신 표기: Regenerate / Branch 요청·응답 통합<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 (api/는 사실상 라우터 분할 필수 패턴, schemas는 도메인 응집을 위해 turn.py로 통합 유지) |
 | 2026-05-22 | 0.2.9 | **§5.1 frontend 폴더 트리 정합화** (9단계-B compliance-agent 자동 수정 항목 인계):<br>**신규 항목 반영** (9단계-B SidebarContext 산출물):<br>- `frontend/src/contexts/SidebarContext.tsx` 신규 — 사이드바 `collapsed` 상태 전역 공유 + `localStorage` 영속화 (UI_SPEC §6.2 A안 채택 결과)<br>**비기능 패치**: 본문 결정·구조 변경 없음. 폴더 트리 정합화만 |
+| 2026-06-03 | 0.2.15 | **컴파일드 타워 — 게이지·단계 시스템 + 안전장치 도입** (크랙 LLM Thinking 유출 벤치마크):<br>**§3.4.2 게이지·단계 시스템 신규** — 호감도(양방향 ±1~3 / 특수 ±5~10) + 굴복도(일방향 +1~4 / 특수 +10) 게이지 2종 + 6단계(0~5) 허용/금지 표 표준화:<br>- `[STATE_DELTA]` 메타 태그 신설 (메타 태그 4종 → 5종)<br>- `MemoryRepository.get_gauge_state` / `update_gauge_state` 헬퍼 (Relations.summary JSON 안 11-B 패턴, Forbidden 5 회피)<br>- SSE `memory_updated.trigger="gauge_changed"` 확장 (Forbidden 9는 신규 이벤트 금지지만 trigger enum 확장은 허용 선례화)<br>- GaugePanel 컴포넌트 신규 (UI_SPEC 14종 → 15종) — info 블록 패턴 미도입, UI 사이드 패널 단독 표시<br>**§4.17 게이지·단계 시스템 결정 신규** — 모든 스토리(SFW 일상물~NSFW 조교물) 표준화. 스토리 제작자는 `stages.yaml`로 단계 임계값·허용/금지·선호/불호 정의<br>**§4.18 안전장치 결정 신규** — User Character Boundary (사용자 캐릭터 행동·발화·감정 묘사 금지) + Character Mental Stability (강한 멘탈 + 사과 시 용서 + 영구 멘탈 붕괴 차단)<br>**§3.4.1 [10] Output Order Reasoning 5단계** — State → Personality Filter → Action Sequence → Draft → Update (API_SPEC §8.1 정합)<br>**[4] Relations / Goals 블록 확장** — 게이지 상태 + 현재 단계 허용/금지 + 게이지 변동 트리거 매 턴 주입<br>**§5.1 폴더 트리 갱신** — `stories/{story}/stages.yaml` 추가<br>**부록 A.3 페르소나 메타 정보 갱신** — 메타 태그 3종 → 5종, Output Order Reasoning 5단계, 안전장치 2종 명시<br>**부록 A.5 페르소나 변경 이력** — v0.2.3 (PERSONA.md 본체 v0.2.3 패치 동반) 추가 |
 | 2026-05-22 | 0.2.10 | **Gemma 4 호출 트리거 명세화** (MUST-HAVE, v0.2.4까지 "씬 종료 메타 태그" 표현만 박혀있고 명세 부재였던 영역 결박):<br>**§3.4.1 씬(Scene) 정의 신규** — 측정 가능한 기준 2종 OR 조건:<br>- 트리거 1: 5턴 임계 → `slot_type="turn_window"` short_term INSERT, 키워드 `"Day N. a-b턴"`<br>- 트리거 2: `[TIME_ADVANCE: day]` 메타 태그 → `slot_type="daily_summary"` **long_term 직행 INSERT**, 키워드 `"Day N. 종합 요약"`<br>- 두 트리거 동시 발생 시: turn_window → daily_summary 순서 (daily_summary가 방금 생성된 turn_window 포함)<br>- 시간대 메타 태그(`morning`/`afternoon`/`evening`/`night`): Gemma 미호출, `turns.time_of_day` 갱신만<br>- `slot_type`은 `summary` JSON 필드 키로 박음 (Forbidden 5 회피, 스키마 변경 X)<br>**§3.2 메타 태그 4종으로 확장** (구 3종 → 4종):<br>- `[TIME_ADVANCE: morning\|afternoon\|evening\|night\|day]` 신규<br>- LLM 출력 가이드는 `PERSONA.md` [메타 태그 출력 규칙] 절 참조<br>**§4.6.1 LLM 전환 scope 정의 신규**:<br>- `permanent` (config.yaml 갱신, 사용자 명시 재전환 시까지) / `scene` (씬 종료 시 자동 복귀)<br>- v0.2.4까지 API_SPEC `single_turn` ↔ SPEC.md `scene` 모순 상태였던 부분 `scene`으로 통일<br>**§3.4 Short-term / Long-term Memory 행 갱신**: 트리거·슬롯 형태 명세 §3.4.1 정합화<br>**§4.7 표현 정정**: "씬 종료 메타 태그 기반" → "§3.4.1 트리거 2종 기반"<br>**비기능 패치 성격**: 본문 결정 추가(트리거 명세, scope 결박, 메타 태그 4종), 구조 변경 0건. memory_updated SSE trigger enum 갱신은 API_SPEC v0.2.4에서 정합. 백엔드/프론트엔드 코드 정합은 다음 단계(10단계 또는 후속 인계)에서 진행 |
