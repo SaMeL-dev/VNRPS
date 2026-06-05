@@ -62,6 +62,20 @@ class TurnsRepository:
         rows = result.scalars().all()
         return [self._to_dict(r) for r in reversed(rows)]
 
+    async def get_all(self, session_id: str) -> list[dict]:
+        """세션의 전체 턴을 turn_id 오름차순으로 반환. 히스토리 복원용 (GET /scene/turns).
+
+        저장 구조 불변 — 단순 전량 SELECT. get_working_context와 동일 패턴.
+        """
+        stmt = (
+            select(Turn)
+            .where(Turn.session_id == session_id)
+            .order_by(Turn.turn_id.asc())
+        )
+        result = await self._session.execute(stmt)
+        rows = result.scalars().all()
+        return [self._to_dict(r) for r in rows]
+
     async def get_current_turn_id(self, session_id: str) -> int:
         stmt = select(func.coalesce(func.max(Turn.turn_id), -1)).where(
             Turn.session_id == session_id

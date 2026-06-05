@@ -275,12 +275,55 @@ async def create_session(
             },
         )
 
+    sess_mgr = SessionManager()
+    existing_dirs = sess_mgr.iter_session_dirs(story_id, user_id)
+
+    # ── 빈 세션 재사용 (QA 4-1: 무한 세션 생성 방지) ──
+    # 실제 사용자 턴이 없는 세션(DB sessions.turn_count == 0; 오프닝 turn 0은
+    # increment_turn_count 대상이 아니므로 0 유지)이 이미 있으면 새로 만들지 않고
+    # 가장 최근 것을 재사용한다. index의 turn_count는 게임플레이 중 갱신되지 않아
+    # stale일 수 있으므로 각 세션 DB의 turn_count를 직접 확인한다.
+    empty_metas: list[dict] = []
+    for d in existing_dirs:
+        sid = d.name
+        try:
+            fac = await svc.get_db_session_factory(story_id, user_id, sid)
+            async with fac() as db:
+                srepo = SessionsRepository(db)
+                meta = await srepo.get(sid)
+            if meta is not None and (meta.get("turn_count") or 0) == 0:
+                empty_metas.append(meta)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("빈 세션 탐색 중 건너뜀 (session=%s): %s", sid, e)
+            continue
+
+    if empty_metas:
+        reuse = max(
+            empty_metas,
+            key=lambda m: m.get("last_played_at") or m.get("created_at"),
+        )
+        reuse_sid = reuse["session_id"]
+        fac = await svc.get_db_session_factory(story_id, user_id, reuse_sid)
+        async with fac() as db:
+            cur = await TurnsRepository(db).get_current_turn_id(reuse_sid)
+        db_path = svc.settings_manager.resolve_db_path(story_id, user_id, reuse_sid)
+        logger.info(
+            "빈 세션 재사용: session=%s story=%s user=%s", reuse_sid, story_id, user_id
+        )
+        return SessionCreateResponse(
+            session_id=reuse_sid,
+            story_id=story_id,
+            user_id=user_id,
+            title=reuse.get("title") or reuse_sid,
+            created_at=reuse["created_at"],
+            current_turn_id=max(cur, 0),
+            session_db_path=str(db_path).replace("\\", "/"),
+        )
+
     # 1) UUID v4 발급
     new_session_id = str(uuid.uuid4())
 
     # 자동 제목 ("에피소드 N", SPEC S-18 step 2)
-    sess_mgr = SessionManager()
-    existing_dirs = sess_mgr.iter_session_dirs(story_id, user_id)
     title = body.title or sess_mgr.generate_auto_title(len(existing_dirs))
 
     # 2) DB 세션 팩토리 — get_db_session_factory가 폴더 생성 + 스키마 초기화 책임
@@ -300,7 +343,7 @@ async def create_session(
             },
         ) from e
 
-    # 3) sessions row INSERT
+    # 3) sessions row INSERT + 오프닝 씬 turn 0 INSERT
     async with factory() as db:
         sessions_repo = SessionsRepository(db)
         created = await sessions_repo.create(
@@ -309,6 +352,24 @@ async def create_session(
             user_id=user_id,
             title=title,
         )
+
+        # QA 4-1: 새 세션 진입 시 라나 세계관 0턴 화면이 보이도록 오프닝을 turn 0으로 삽입.
+        # 기존엔 GET /scene/state의 session_meta is None 분기에서만 삽입됐는데, POST가
+        # sessions row를 먼저 만들어 그 분기를 못 타 새 세션이 빈 화면이었음.
+        # increment_turn_count는 호출하지 않음 → turn_count는 0 유지(빈 세션 재사용 정합).
+        opening = svc.story_loader.get_opening_scene(story_id)
+        if opening:
+            turns_repo = TurnsRepository(db)
+            await turns_repo.add(
+                session_id=new_session_id,
+                user_input="",
+                assistant_response=opening,
+                assistant_response_raw=opening,
+                day=1,
+                time_of_day="오후",
+                active_provider="system",
+            )
+
         await db.commit()
 
     db_path = svc.settings_manager.resolve_db_path(story_id, user_id, new_session_id)

@@ -136,3 +136,22 @@ class SceneState(BaseModel):
     is_turn_in_progress: bool
     session_meta: SessionMeta
     regen_state: RegenState
+
+
+# ── 전체 턴 히스토리 모델 (GET /scene/turns — QA 4라운드 히스토리 복원) ──
+
+class TurnHistoryItem(BaseModel):
+    turn_id: int
+    user_input: str
+    assistant_response: str
+    day: int
+    time_of_day: str
+    image_url: Optional[str] = None
+    edited_by_user: bool = False
+
+
+class TurnsHistoryResponse(BaseModel):
+    session_id: str
+    story_id: str
+    total: int
+    turns: list[TurnHistoryItem] = []

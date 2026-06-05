@@ -171,6 +171,23 @@ interface SceneStateResponse {
   };
 }
 
+// ---- 전체 턴 히스토리 응답 타입 (GET /scene/turns — QA 4-2/4-3) ----
+
+interface TurnsHistoryResponse {
+  session_id: string;
+  story_id: string;
+  total: number;
+  turns: Array<{
+    turn_id: number;
+    user_input: string;
+    assistant_response: string;
+    day: number;
+    time_of_day: string;
+    image_url: string | null;
+    edited_by_user: boolean;
+  }>;
+}
+
 // ---- 메인 컴포넌트 ----
 
 export default function Play() {
@@ -643,6 +660,11 @@ export default function Play() {
   useEffect(() => {
     void (async () => {
       try {
+        // 세션 전환 시 이전 세션 잔상 제거 (QA 4-1: 같은 /play 경로 재진입 시 리마운트 없음)
+        setTurns([]);
+        setCurrentSuggestions([]);
+        regen.clearCandidates();
+
         const res = await fetch(`/scene/state`, {
           headers: {
             "X-User-Id": settings.userId,
@@ -667,19 +689,60 @@ export default function Play() {
           timeOfDay: data.time_of_day,
         });
 
-        if (data.last_text) {
-          setTurns([
-            {
-              turnId: data.current_turn_id,
-              role: "character",
-              text: data.last_text,
-              images: data.last_image_url
-                ? [{ url: data.last_image_url, placeholderIndex: 0, arrivedAfterComplete: false }]
-                : [],
-              suggestions: [],
-              isStreaming: false,
+        // 전체 턴 히스토리 로드 (QA 4-2/4-3) — GET /scene/state는 마지막 턴만 주므로
+        // 0턴부터 모두 복원하려면 별도 엔드포인트(GET /scene/turns)가 필요하다.
+        try {
+          const turnsRes = await fetch(`/scene/turns`, {
+            headers: {
+              "X-User-Id": settings.userId,
+              "X-Session-Id": settings.sessionId,
+              "X-Story-Id": storyId,
             },
-          ]);
+          });
+          if (turnsRes.ok) {
+            const hist: TurnsHistoryResponse = await turnsRes.json();
+            const rebuilt: TurnEntry[] = [];
+            for (const t of hist.turns) {
+              // 한 row = (사용자 입력 + 라나 응답). user_input이 있으면 사용자 버블 분리.
+              if (t.user_input && t.user_input.trim()) {
+                rebuilt.push({
+                  turnId: t.turn_id,
+                  role: "user",
+                  text: t.user_input,
+                  images: [],
+                  suggestions: [],
+                  isStreaming: false,
+                });
+              }
+              rebuilt.push({
+                turnId: t.turn_id,
+                role: "character",
+                text: t.assistant_response,
+                images: t.image_url
+                  ? [{ url: t.image_url, placeholderIndex: 0, arrivedAfterComplete: false }]
+                  : [],
+                suggestions: [],
+                isStreaming: false,
+              });
+            }
+            setTurns(rebuilt);
+          } else if (data.last_text) {
+            // 폴백: 히스토리 엔드포인트 실패 시 마지막 턴만이라도 표시
+            setTurns([
+              {
+                turnId: data.current_turn_id,
+                role: "character",
+                text: data.last_text,
+                images: data.last_image_url
+                  ? [{ url: data.last_image_url, placeholderIndex: 0, arrivedAfterComplete: false }]
+                  : [],
+                suggestions: [],
+                isStreaming: false,
+              },
+            ]);
+          }
+        } catch (histErr) {
+          console.warn("[Play] /scene/turns 실패:", histErr);
         }
 
         // Regen 후보 복원 (S-09)
