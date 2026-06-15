@@ -58,3 +58,13 @@ dist/
 # 통합 실행 프로그램
 start-vnrps.bat
 start-vnrps.ps1
+
+# QA 런타임 산출물 (서버 로그·스크린샷·휘발성 리포트)
+logs/
+docs/testcase/reports/*
+!docs/testcase/reports/REPORT_TEMPLATE.md
+# Playwright MCP 런타임 산출물 (스냅샷·트레이스)
+.playwright-mcp/
+
+# 서버 런타임 로그 (uvicorn / vite)
+*.log

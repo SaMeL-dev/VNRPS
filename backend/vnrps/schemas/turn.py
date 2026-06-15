@@ -147,6 +147,8 @@ class TurnHistoryItem(BaseModel):
     day: int
     time_of_day: str
     image_url: Optional[str] = None
+    audio_url: Optional[str] = None
+    suggestions: list[str] = []
     edited_by_user: bool = False
 
 

@@ -16,6 +16,12 @@ interface AudioQueueItem {
   chunkType: ChunkType;
 }
 
+export interface AudioQueueContext {
+  storyId: string;
+  userId: string;
+  sessionId: string;
+}
+
 export interface AudioQueueReturn {
   /** 현재 재생 중인 turnId */
   currentTurnId: number | null;
@@ -29,8 +35,8 @@ export interface AudioQueueReturn {
     chunkType: ChunkType;
     duration_ms: number;
   }) => Promise<void>;
-  /** 특정 턴의 캐시된 오디오 재재생 */
-  replayTurn: (turnId: number) => void;
+  /** 특정 턴의 캐시된 오디오 재재생. 캐시 miss 시 ctx가 주어지면 fetch 폴백 */
+  replayTurn: (turnId: number, ctx?: AudioQueueContext) => void | Promise<void>;
   /** 재생 중지 */
   stop: () => void;
   /** 현재 fragment 재생 남은 시간 (ms). TextStreamer 동기화용 */
@@ -160,37 +166,75 @@ export function useAudioQueue(voiceMode: VoiceMode): AudioQueueReturn {
     [voiceMode, getAudioContext, playNext]
   );
 
-  // 특정 턴 캐시 재재생
+  // 특정 턴 캐시 재재생. 캐시 miss 시 ctx가 주어지면 GET /scene/audio fetch 폴백 (QA 5-2)
   const replayTurn = useCallback(
-    (turnId: number) => {
-      const cached = cacheRef.current.get(turnId);
-      if (!cached || cached.length === 0) return;
-
-      // 현재 재생 중지
+    async (turnId: number, ctx?: AudioQueueContext) => {
+      // 1) 현재 재생 중지 (캐시 hit/miss 공통)
       if (sourceNodeRef.current) {
         sourceNodeRef.current.onended = null;
-        sourceNodeRef.current.stop();
+        try {
+          sourceNodeRef.current.stop();
+        } catch {
+          // ignore
+        }
         sourceNodeRef.current = null;
       }
       queueRef.current = [];
-
-      // 캐시된 buffer들을 큐에 다시 삽입
-      cached.forEach((buffer, index) => {
-        if (buffer) {
-          queueRef.current.push({
-            buffer,
-            turnId,
-            index,
-            // 재재생 시 캐시만 있고 chunkType 정보 없음 → character 기본값 (대사만 캐시됨)
-            chunkType: "character",
-          });
-        }
-      });
-
       playingRef.current = false;
-      playNext();
+
+      const cached = cacheRef.current.get(turnId);
+      if (cached && cached.length > 0) {
+        // 캐시 hit: 기존 흐름
+        cached.forEach((buffer, index) => {
+          if (buffer) {
+            queueRef.current.push({
+              buffer,
+              turnId,
+              index,
+              chunkType: "character",
+            });
+          }
+        });
+        playNext();
+        return;
+      }
+
+      // 캐시 miss + 컨텍스트 부재 → 폴백 불가
+      if (!ctx) return;
+
+      // 캐시 miss + 컨텍스트 존재 → GET /scene/audio fetch
+      try {
+        const url =
+          `/scene/audio/${turnId}` +
+          `?story_id=${encodeURIComponent(ctx.storyId)}` +
+          `&user_id=${encodeURIComponent(ctx.userId)}` +
+          `&session_id=${encodeURIComponent(ctx.sessionId)}`;
+        const res = await fetch(url, {
+          headers: {
+            "X-User-Id": ctx.userId,
+            "X-Session-Id": ctx.sessionId,
+            "X-Story-Id": ctx.storyId,
+          },
+        });
+        if (!res.ok) return; // 404 등 — 무동작 (TTS 미수행 턴)
+        const arrayBuffer = await res.arrayBuffer();
+        const audioCtx = getAudioContext();
+        const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+
+        // 캐시 채우기 + 큐 삽입
+        cacheRef.current.set(turnId, [audioBuffer]);
+        queueRef.current.push({
+          buffer: audioBuffer,
+          turnId,
+          index: 0,
+          chunkType: "character",
+        });
+        playNext();
+      } catch (err) {
+        console.warn("[useAudioQueue] 듣기 fetch 실패:", err);
+      }
     },
-    [playNext]
+    [playNext, getAudioContext]
   );
 
   // 재생 중지

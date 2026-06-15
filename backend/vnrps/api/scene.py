@@ -6,11 +6,15 @@ API_SPEC §5.1, §5.2, §5.13, §5.14, §5.17 / SPEC.md S-01, S-02, S-08, S-09, 
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse
+from sqlalchemy import update
+
+from vnrps.db.models import Turn
 
 from vnrps.api.deps import RequestContext, get_services, parse_headers
 from vnrps.branch.manager import BranchManager
@@ -18,7 +22,8 @@ from vnrps.db.repositories.memory_repo import MemoryRepository
 from vnrps.db.repositories.regen_repo import RegenRepository
 from vnrps.db.repositories.sessions_repo import SessionsRepository
 from vnrps.db.repositories.turns_repo import TurnsRepository
-from vnrps.orchestrator import Orchestrator
+from vnrps.orchestrator import Orchestrator, generate_opening_assets
+from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
 from vnrps.regen.manager import RegenManager
 from vnrps.schemas.sse import BranchFailedPayload, ErrorPayload, TurnPausedPayload
 from vnrps.schemas.turn import (
@@ -38,9 +43,22 @@ from vnrps.sse.emitter import SSEEmitter
 
 router = APIRouter(prefix="/scene", tags=["scene"])
 
+logger = logging.getLogger(__name__)
+
 
 # ── 동시 요청 추적 (§5.1.5) ──
 _active_sessions: set[str] = set()
+
+
+# ── opening 메타 태그 잔존 감지용 ──
+# turns 테이블 schema 변경 없이 1회성 자동 cleanup (QA 5라운드 후속).
+_META_TAG_FINGERPRINTS = ("[CREATE_IMG:", "[SUGGESTIONS:", "[STATE_DELTA:", "[TIME_ADVANCE:", "[IMG]")
+
+
+def _looks_uncleaned(text: str | None) -> bool:
+    if not text:
+        return False
+    return any(tag in text for tag in _META_TAG_FINGERPRINTS)
 
 
 # ────────────────────────────────────────────
@@ -77,22 +95,57 @@ async def get_scene_state(
             )
             await db.commit()
 
-            # S-01 step 5: opening_scene → turn_id=0 INSERT
+        # QA 5-3 복구: turn 0 자체가 부재한 경우 명시 INSERT.
+        # POST /sessions가 story 콘텐츠 누락 등으로 오프닝을 넣지 못한 세션에 더해,
+        # turn 1+만 있고 turn 0만 누락된 옛 세션도 함께 회복하기 위해
+        # `turns_repo.get(session_id, 0)`로 명시 검사 후 add_with_id(turn_id=0)로 INSERT.
+        # turn_count는 증가시키지 않음(빈 세션 재사용 정합 + opening은 메타 태그 strip).
+        turn_zero = await turns_repo.get(ctx.session_id, 0)
+        current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
+        opening_to_schedule: str | None = None  # commit 후 fire-and-forget 트리거용
+        if turn_zero is None:
             opening = svc.story_loader.get_opening_scene(ctx.story_id)
+            logger.info(
+                "turn 0 회복 시도: session=%s story=%s opening_len=%d current_turn_id=%d",
+                ctx.session_id, ctx.story_id, len(opening) if opening else 0, current_turn_id,
+            )
             if opening:
-                await turns_repo.add(
+                await turns_repo.add_with_id(
+                    turn_id=0,
                     session_id=ctx.session_id,
                     user_input="",
-                    assistant_response=opening,
+                    assistant_response=strip_all_meta_tags(opening),
                     assistant_response_raw=opening,
                     day=1,
                     time_of_day="오후",
                     active_provider="system",
                 )
                 await db.commit()
-
-        # 마지막 턴 조회
-        current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
+                current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
+                logger.info(
+                    "turn 0 INSERT 완료: session=%s new_current_turn_id=%d",
+                    ctx.session_id, current_turn_id,
+                )
+                opening_to_schedule = opening
+            else:
+                logger.warning(
+                    "turn 0 회복 실패 — opening_scene 부재: session=%s story=%s",
+                    ctx.session_id, ctx.story_id,
+                )
+        elif _looks_uncleaned(turn_zero.get("assistant_response")):
+            # 옛 QA 5라운드 fix가 적용되기 전 INSERT된 0턴은 raw 메타 태그가 본문에
+            # 그대로 박혀 있어 UI에 노출된다. 1회성 자동 cleanup —
+            # edited_by_user 마커는 건드리지 않는다(시스템 회복은 사용자 편집과 무관).
+            cleaned = strip_all_meta_tags(
+                turn_zero.get("assistant_response_raw") or turn_zero.get("assistant_response") or ""
+            )
+            if cleaned and cleaned != turn_zero.get("assistant_response"):
+                await db.execute(
+                    update(Turn)
+                    .where(Turn.session_id == ctx.session_id, Turn.turn_id == 0)
+                    .values(assistant_response=cleaned)
+                )
+                await db.commit()
         last_turn = (
             await turns_repo.get(ctx.session_id, current_turn_id)
             if current_turn_id >= 0
@@ -134,6 +187,23 @@ async def get_scene_state(
             regen_state=regen_state,
         )
 
+    # ── opening 자산 백그라운드 생성 (DB commit 후, async with 밖) ──
+    # POST /sessions에서 못 들어간 옛 세션이 첫 GET /scene/state 진입 시 트리거.
+    if opening_to_schedule:
+        asyncio.create_task(
+            generate_opening_assets(
+                image_adapter=svc.image_adapter,
+                tts_dispatcher=svc.tts_dispatcher,
+                settings=settings,
+                story_id=ctx.story_id,
+                user_id=ctx.user_id,
+                session_id=ctx.session_id,
+                opening_raw=opening_to_schedule,
+                voice_mode=settings.tts.voice_mode,
+                image_enabled=settings.image.enabled,
+            )
+        )
+
     return state
 
 
@@ -168,8 +238,21 @@ async def get_scene_turns(
         turns_repo = TurnsRepository(db)
         rows = await turns_repo.get_all(ctx.session_id)
 
+    # 진단 로그 — 옛 세션 0턴 누락 추적용 (QA 5라운드 후속).
+    # rows 자체에 turn 0이 없는 경우 vs 있는데 프론트가 누락하는 경우 구분.
+    logger.info(
+        "GET /scene/turns: session=%s rows=%d turn_ids=%s",
+        ctx.session_id, len(rows), [r["turn_id"] for r in rows[:10]],
+    )
+
     items: list[TurnHistoryItem] = []
-    for row in rows:
+    # 마지막 'LLM 톤' 턴의 suggestions를 raw에서 복원 (QA 5-6).
+    # opening turn(active_provider="system")도 SUGGESTIONS 메타 태그를 포함하므로
+    # system 제외 없이 마지막 row 기준으로 잡는다. 사용자 row(user_input만 있는
+    # 미래 분리 케이스)는 raw가 없어 자연스럽게 빈 배열 반환.
+    last_llm_idx = len(rows) - 1 if rows else -1
+
+    for idx, row in enumerate(rows):
         turn_id = row["turn_id"]
         image_path = scene_cache_dir / f"{turn_id}.png"
         image_url = (
@@ -178,6 +261,23 @@ async def get_scene_turns(
             if image_path.is_file()
             else None
         )
+        audio_path = scene_cache_dir / f"{turn_id}.wav"
+        audio_url = (
+            f"/scene/audio/{turn_id}"
+            f"?story_id={ctx.story_id}&user_id={ctx.user_id}&session_id={ctx.session_id}"
+            if audio_path.is_file()
+            else None
+        )
+
+        suggestions: list[str] = []
+        if idx == last_llm_idx:
+            raw_text = row.get("assistant_response_raw") or row.get("assistant_response") or ""
+            try:
+                parsed = parse_meta_tags(raw_text)
+                suggestions = list(parsed.suggestions)
+            except Exception:  # noqa: BLE001
+                suggestions = []
+
         items.append(
             TurnHistoryItem(
                 turn_id=turn_id,
@@ -186,6 +286,8 @@ async def get_scene_turns(
                 day=row["day"],
                 time_of_day=row["time_of_day"],
                 image_url=image_url,
+                audio_url=audio_url,
+                suggestions=suggestions,
                 edited_by_user=bool(row.get("edited_by_user")),
             )
         )
@@ -295,6 +397,15 @@ async def post_scene_turn(
 
                 await db.commit()
         except Exception:
+            # QA 5라운드: 백엔드 console에 traceback이 안 보이던 가시성 공백 해소.
+            # 기존 emit_error만 호출하던 흐름은 UI fatal 다이얼로그만 띄우고
+            # 원인 파악이 불가능했음. uvicorn stderr에 전체 traceback 출력.
+            logger.exception(
+                "process_turn internal error: session=%s story=%s user=%s",
+                ctx.session_id,
+                ctx.story_id,
+                ctx.user_id,
+            )
             await emitter.emit_error(
                 ErrorPayload(
                     stage="internal",
@@ -725,6 +836,57 @@ async def get_scene_image(
         )
 
     return FileResponse(str(image_path), media_type="image/png")
+
+
+# ────────────────────────────────────────────
+# GET /scene/audio/{turn_id}  (QA 5-2 — 듣기 버튼 영속화)
+# ────────────────────────────────────────────
+
+@router.get("/audio/{turn_id}")
+async def get_scene_audio(
+    turn_id: int,
+    story_id: str | None = None,
+    user_id: str | None = None,
+    session_id: str | None = None,
+    ctx: RequestContext = Depends(parse_headers),
+):
+    """씬 오디오 파일 응답 — 합본 WAV.
+
+    경로 패턴은 orchestrator._synthesize_and_emit_audio의 저장 경로와 동일:
+        stories/{story_id}/users/{user_id}/sessions/{session_id}/scene_cache/{turn_id}.wav
+
+    파일 없으면 404. <audio> 태그 또는 fetch가 헤더를 못 보내는 케이스 대응으로
+    쿼리 파라미터(story_id/user_id/session_id)가 있으면 우선 적용 (5-2 패턴, 이미지와 정합).
+
+    Regen 후보 오디오는 영속화 대상 X (Forbidden 7 정합) — 본 엔드포인트는 메인 턴만.
+    """
+    svc = get_services()
+    settings = svc.settings_manager.settings
+
+    resolved_story = story_id or ctx.story_id
+    resolved_user = user_id or ctx.user_id
+    resolved_session = session_id or ctx.session_id
+
+    db_path = Path(
+        settings.db.sqlite_path_template.format(
+            story=resolved_story, user=resolved_user, session=resolved_session
+        )
+    )
+    scene_cache_dir = db_path.parent / "scene_cache"
+    audio_path = scene_cache_dir / f"{turn_id}.wav"
+    if not audio_path.exists() or not audio_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "code": "AUDIO_NOT_FOUND",
+                    "stage": "validation",
+                    "message": f"오디오 파일을 찾을 수 없습니다: {turn_id}.wav",
+                }
+            },
+        )
+
+    return FileResponse(str(audio_path), media_type="audio/wav")
 
 
 # ── 내부 헬퍼 ──

@@ -30,7 +30,7 @@ _WAV_HEADER_SIZE = 44
 _CHUNK_THRESHOLD = 64000
 
 
-def _build_wav(
+def build_wav(
     pcm_data: bytes,
     sample_rate: int = 32000,
     channels: int = 1,
@@ -154,7 +154,7 @@ class TTSDispatcher:
                     while len(buffer) >= _CHUNK_THRESHOLD:
                         pcm_chunk = buffer[:_CHUNK_THRESHOLD]
                         buffer = buffer[_CHUNK_THRESHOLD:]
-                        wav_data = _build_wav(pcm_chunk)
+                        wav_data = build_wav(pcm_chunk)
                         yield AudioFragment(
                             audio_b64=base64.b64encode(wav_data).decode(),
                             index=idx,
@@ -164,7 +164,7 @@ class TTSDispatcher:
                         idx += 1
 
                 if buffer:
-                    wav_data = _build_wav(buffer)
+                    wav_data = build_wav(buffer)
                     yield AudioFragment(
                         audio_b64=base64.b64encode(wav_data).decode(),
                         index=idx,

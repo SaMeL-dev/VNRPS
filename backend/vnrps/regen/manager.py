@@ -258,12 +258,13 @@ class RegenManager:
 
         # ── 7. Meta-tag 파싱 ──
         parsed = parse_meta_tags(full_response)
-        cleaned_text = parsed.cleaned_text
         cleaned_for_db = strip_all_meta_tags(full_response)
 
-        # text_chunk SSE 송출 (candidate_id 포함)
+        # text_chunk SSE 송출 (candidate_id 포함).
+        # QA 5라운드 후속: orchestrator와 동일 정책 — [IMG] 노출 차단을 위해
+        # cleaned_for_db(strip_all_meta_tags 결과) 사용.
         is_first_visible = True
-        text_chunks = self._split_text_for_streaming(cleaned_text)
+        text_chunks = self._split_text_for_streaming(cleaned_for_db)
         for text_piece in text_chunks:
             await emitter.emit_text_chunk(
                 TextChunkPayload(
