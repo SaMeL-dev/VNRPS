@@ -23,9 +23,11 @@ v0.2.13 — Output Order를 정적 prefix → 동적 suffix로 이동:
 3. 1시간 이상 자리 비움 (TTL "1h" 만료)
    ※ image/suggestions 토글 변화는 v0.2.13에서 Output Order 동적 이동으로 해소 (캐시 무효화 X)
 
-Dual-Auth + Sonnet plan (2026-06-04 결정):
+Dual-Auth + Sonnet plan (2026-06-04 결정 / 2026-06-15 시행):
 - 답변 LLM 옵션에 Sonnet 4.5/4.6 추가 (비용 완화 목적, QA 단계).
-- dual-auth(OAuth) 경로는 6.15 이후 별도 작업으로 분리.
+- dual-auth(OAuth) 경로: anthropic SDK 0.103.0 `AsyncAnthropic(auth_token=...)` 직접 지원
+  으로 별도 `ClaudeOAuthAdapter` 분리 없이 본 어댑터의 `auth_mode` 분기만으로 처리.
+  6.15 이후 dual-bucket billing 도입으로 부분 합법화 (사용자 책임).
 - 모델별 최소 캐시 토큰을 MIN_CACHE_TOKENS 맵으로 분리.
 """
 
@@ -39,7 +41,7 @@ from typing import Any, AsyncIterator
 import httpx
 from anthropic import AsyncAnthropic
 
-from vnrps.schemas.settings import ClaudeModelId
+from vnrps.schemas.settings import ClaudeAuthMode, ClaudeModelId
 
 logger = logging.getLogger(__name__)
 
@@ -106,28 +108,87 @@ class ClaudeAdapter:
         self,
         api_key: str | None = None,
         model: ClaudeModelId = "claude-opus-4-7",
+        auth_mode: ClaudeAuthMode = "api_key",
+        oauth_token: str | None = None,
+        account_label: str | None = None,
     ) -> None:
+        """Claude 어댑터.
+
+        Args:
+            api_key: Anthropic API 키. None이면 환경변수 `ANTHROPIC_API_KEY`로 fallback.
+            model: 활성 모델 ID.
+            auth_mode: "api_key"(기본) | "oauth". v0.2.17 dual-auth.
+            oauth_token: auth_mode="oauth"일 때 사용할 Pro 구독 access_token.
+            account_label: 활성 OAuth 계정 라벨 (로깅·응답 echo 용).
+        """
         self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         self._model: ClaudeModelId = model
+        self._auth_mode: ClaudeAuthMode = auth_mode
+        self._oauth_token: str | None = oauth_token
+        self._account_label: str | None = account_label
         self._client: AsyncAnthropic | None = None
         # last_usage 키: input_tokens / output_tokens / cache_read_tokens / cache_creation_tokens
         self.last_usage: dict | None = None
 
+        # OAuth 모드 진입 시 silent billing 경고 (생성자에서도 1회 점검).
+        if self._auth_mode == "oauth":
+            self._warn_if_silent_billing_risk()
+
     def _get_client(self) -> AsyncAnthropic:
         if self._client is None:
-            self._client = AsyncAnthropic(api_key=self._api_key)
+            # anthropic SDK 0.103.0: api_key/auth_token 둘 다 명시 인자 우선.
+            # 동일 키를 두 번 안 넣고 모드별 분기.
+            if self._auth_mode == "oauth":
+                if not self._oauth_token:
+                    raise RuntimeError(
+                        "auth_mode='oauth'인데 oauth_token이 비어 있습니다. "
+                        "set_auth로 활성 토큰을 설정해 주세요."
+                    )
+                self._client = AsyncAnthropic(auth_token=self._oauth_token)
+            else:
+                self._client = AsyncAnthropic(api_key=self._api_key)
         return self._client
+
+    def _invalidate_client(self) -> None:
+        """auth/model 변경 시 호출. 다음 _get_client() 호출에서 재생성."""
+        self._client = None
+
+    def _warn_if_silent_billing_risk(self) -> None:
+        """OAuth 모드인데 `ANTHROPIC_API_KEY` 환경변수가 설정돼 있으면 경고.
+
+        anthropic SDK 0.103.0은 명시 인자(auth_token)가 우선이라 실제 충돌은 발생 안 함.
+        그러나 향후 SDK 동작 변경 또는 다른 SDK 경로 사용 시 silent billing 위험 존재.
+        키워드 `silent_billing_risk`로 grep 가능하게 로깅.
+        """
+        env_key = os.environ.get("ANTHROPIC_API_KEY")
+        if env_key:
+            logger.warning(
+                "silent_billing_risk: auth_mode='oauth' 활성 중이나 환경변수 "
+                "ANTHROPIC_API_KEY가 설정돼 있습니다. anthropic SDK 0.103.0은 명시 "
+                "auth_token이 우선이라 즉시 충돌은 없으나, 검증이 필요합니다."
+            )
 
     @property
     def model(self) -> ClaudeModelId:
         """현재 활성 모델 ID. POST /llm/switch + llm_switched payload용."""
         return self._model
 
+    @property
+    def auth_mode(self) -> ClaudeAuthMode:
+        """현재 활성 인증 모드. POST /llm/switch 응답 echo용."""
+        return self._auth_mode
+
+    @property
+    def account_label(self) -> str | None:
+        """현재 활성 OAuth 계정 라벨. api_key 모드 또는 미설정 시 None."""
+        return self._account_label
+
     def set_model(self, model: ClaudeModelId) -> None:
-        """런타임 모델 교체. AsyncAnthropic client 캐시는 모델 비의존이라 무효화 불필요.
+        """런타임 모델 교체.
 
         호출자(POST /llm/switch 핸들러)는 본 메서드 호출 후 settings.llm.claude.model도
         영구 갱신해야 함 (SettingsManager.patch 경유).
+        AsyncAnthropic client는 모델 비의존이지만 일관성 위해 무효화.
         """
         if model not in MIN_CACHE_TOKENS:
             # 신규 모델 ID 추가 시 MIN_CACHE_TOKENS 맵 동시 갱신 필요.
@@ -136,6 +197,40 @@ class ClaudeAdapter:
                 model, _DEFAULT_MIN_CACHE_TOKENS,
             )
         self._model = model
+        self._invalidate_client()
+
+    def set_auth(
+        self,
+        auth_mode: ClaudeAuthMode,
+        oauth_token: str | None = None,
+        account_label: str | None = None,
+    ) -> None:
+        """런타임 인증 모드 교체 (v0.2.17 dual-auth).
+
+        - auth_mode="api_key": 기존 api_key로 복귀. oauth_token/label은 무시.
+        - auth_mode="oauth": oauth_token 필수. account_label은 응답 echo용.
+
+        호출 직후 `_client` 캐시를 무효화하여 다음 stream_response가 새 인증으로 진입.
+        """
+        if auth_mode not in ("api_key", "oauth"):
+            raise ValueError(f"invalid auth_mode: {auth_mode}")
+        if auth_mode == "oauth" and not oauth_token:
+            raise ValueError("auth_mode='oauth'는 oauth_token 필수입니다.")
+
+        self._auth_mode = auth_mode
+        if auth_mode == "oauth":
+            self._oauth_token = oauth_token
+            self._account_label = account_label
+            self._warn_if_silent_billing_risk()
+        else:
+            self._oauth_token = None
+            self._account_label = None
+
+        self._invalidate_client()
+        logger.info(
+            "set_auth: auth_mode=%s label=%s",
+            auth_mode, account_label,
+        )
 
     def _min_cache_tokens(self) -> int:
         """현재 모델의 최소 캐시 블록 크기."""

@@ -50,7 +50,27 @@ class _AppServices:
         self.settings_manager = SettingsManager()
         s = self.settings_manager.settings
 
-        claude = ClaudeAdapter(model=s.llm.claude.model)
+        # v0.2.17 dual-auth: auth_mode + 활성 OAuth 계정 정보를 어댑터에 전달.
+        claude_cfg = s.llm.claude
+        oauth_token: str | None = None
+        account_label: str | None = None
+        if (
+            claude_cfg.auth_mode == "oauth"
+            and claude_cfg.active_oauth_account_id is not None
+        ):
+            active = self.settings_manager.get_oauth_account(
+                claude_cfg.active_oauth_account_id
+            )
+            if active is not None:
+                oauth_token = active.access_token
+                account_label = active.label
+
+        claude = ClaudeAdapter(
+            model=claude_cfg.model,
+            auth_mode=claude_cfg.auth_mode,
+            oauth_token=oauth_token,
+            account_label=account_label,
+        )
         gemini = GeminiAdapter(
             model=s.llm.gemini.model,
             temperature=s.llm.gemini.temperature,

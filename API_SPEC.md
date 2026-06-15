@@ -647,11 +647,22 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 }
 ```
 
+또는 인증 모드 + OAuth 계정 전환 (v0.2.17 신규, 2026.06.15 dual-bucket billing 시행):
+```json
+{
+  "target_provider": "claude",
+  "target_auth_mode": "oauth",
+  "target_oauth_account_id": "550e8400-e29b-41d4-a716-446655440000"
+}
+```
+
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `target_provider` | enum | ✓ | `"claude"` \| `"gemini"` |
 | `target_model` | enum | ✗ | `"claude-opus-4-7"` \| `"claude-sonnet-4-5"` \| `"claude-sonnet-4-6"` (v0.2.16 신규). 미지정 시 현재 `llm.claude.model` 유지. `target_provider="gemini"`와 동시 지정 시 400 |
-| `scope` | enum | ✗ | `"permanent"`(기본) \| `"scene"`. `target_model` 지정 시 `scope`는 무시되고 항상 `permanent` 강제 (model 변경은 영구) |
+| `target_auth_mode` | enum | ✗ | `"api_key"` \| `"oauth"` (v0.2.17 신규). 미지정 시 현재 `llm.claude.auth_mode` 유지. `target_provider="gemini"`와 동시 지정 시 400 |
+| `target_oauth_account_id` | string | ✗ | OAuth 모드 진입 시 활성 계정의 `account_id` (uuid). `target_auth_mode="oauth"` 시 필수. settings에 존재하지 않으면 400 `OAUTH_ACCOUNT_NOT_FOUND`. `expires_at < now` 면 400 `OAUTH_ACCOUNT_EXPIRED` |
+| `scope` | enum | ✗ | `"permanent"`(기본) \| `"scene"`. `target_model` / `target_auth_mode` / `target_oauth_account_id` 중 하나라도 지정 시 `scope`는 무시되고 항상 `permanent` 강제 (model·인증 변경은 영구) |
 
 `scene`은 현재 씬 종료 시까지 전환 유지 (v0.2.4 갱신, 구 `single_turn` 폐기). 씬 종료 트리거는 ARCHITECTURE §3.4.1 정의 정합:
 - 5턴 임계 도달 (turn_window 생성 시점)
@@ -664,22 +675,97 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 {
   "active_provider": "claude",
   "active_model": "claude-sonnet-4-6",
+  "active_auth_mode": "oauth",
+  "active_oauth_account_label": "pro-1",
   "scope": "permanent",
-  "switched_at": "2026-06-05T14:50:00+09:00"
+  "switched_at": "2026-06-15T14:50:00+09:00"
 }
 ```
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
 | `active_provider` | enum | 전환 후 활성 provider |
-| `active_model` | enum | 전환 후 활성 Claude 모델 (v0.2.16 신규). `claude-opus-4-7` \| `claude-sonnet-4-5` \| `claude-sonnet-4-6`. provider=gemini인 경우에도 settings의 현재 Claude 모델 값을 echo |
-| `scope` | enum | 적용된 scope. model 변경 시 항상 `"permanent"` |
+| `active_model` | enum | 전환 후 활성 Claude 모델 (v0.2.16). `claude-opus-4-7` \| `claude-sonnet-4-5` \| `claude-sonnet-4-6`. provider=gemini인 경우에도 settings의 현재 Claude 모델 값을 echo |
+| `active_auth_mode` | enum | 전환 후 활성 인증 모드 (v0.2.17). `"api_key"` \| `"oauth"`. provider=gemini인 경우에도 settings의 현재 Claude auth_mode를 echo |
+| `active_oauth_account_label` | string \| null | OAuth 모드일 때 활성 계정의 사용자 지정 라벨 (v0.2.17). api_key 모드면 null |
+| `scope` | enum | 적용된 scope. model 또는 auth 변경 시 항상 `"permanent"` |
 | `switched_at` | datetime | 전환 시각 |
 
-`scope: "permanent"`는 `config.yaml`의 `llm.active_provider` / `llm.claude.model`도 갱신.
+`scope: "permanent"`는 `config.yaml`의 `llm.active_provider` / `llm.claude.model` / `llm.claude.auth_mode` / `llm.claude.active_oauth_account_id`도 갱신.
 `scope: "scene"`은 메모리 상태(`llm_adapter`의 `scope_state`)만 갱신, `config.yaml` 미수정. 씬 종료 시 원래 provider로 자동 복귀.
 
-**SSE 변경 없음**: 모델·provider 전환 상태는 본 엔드포인트 HTTP 응답으로만 노출. SSE 신규 이벤트 추가 X (Forbidden 9 준수).
+**SSE 변경 없음**: 모델·provider·인증 전환 상태는 본 엔드포인트 HTTP 응답으로만 노출. SSE 신규 이벤트 추가 X (Forbidden 9 준수).
+
+---
+
+### 5.8.4 `POST /llm/oauth/accounts` (v0.2.17 신규)
+
+#### 5.8.4.1 개요
+Pro 구독 OAuth 토큰 등록. `claude setup-token` 명령으로 발급한 1년 만료 access_token을 라벨과 함께 settings에 영속화.
+
+#### 5.8.4.2 요청
+```json
+{
+  "label": "pro-1",
+  "access_token": "sk-ant-oat01-..."
+}
+```
+
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `label` | string | ✓ | 사용자 지정 라벨 (예: `pro-1`, `pro-2`). 중복 허용 X (서버 검증) |
+| `access_token` | string | ✓ | Pro 구독 OAuth access_token. `claude setup-token` 출력값 |
+
+#### 5.8.4.3 응답 (201)
+```json
+{
+  "account_id": "550e8400-e29b-41d4-a716-446655440000",
+  "label": "pro-1",
+  "issued_at": "2026-06-15T14:30:00+09:00",
+  "expires_at": "2027-06-15T14:30:00+09:00",
+  "active": false
+}
+```
+
+- 서버에서 `account_id` uuid v4 자동 생성
+- `issued_at = now()`, `expires_at = now() + 365일`
+- `access_token`은 응답에 미포함 (보안)
+- `active=false`로 시작. POST /llm/switch로 활성 전환 필요
+
+#### 5.8.4.4 에러
+- 400 `LABEL_DUPLICATE` — 동일 라벨 이미 등록됨
+- 400 `INVALID_TOKEN_FORMAT` — access_token 형식 검증 실패
+
+---
+
+### 5.8.5 `GET /llm/oauth/accounts` (v0.2.17 신규)
+
+#### 5.8.5.1 응답 (200)
+```json
+{
+  "accounts": [
+    {
+      "account_id": "550e8400-...",
+      "label": "pro-1",
+      "issued_at": "2026-06-15T14:30:00+09:00",
+      "expires_at": "2027-06-15T14:30:00+09:00",
+      "active": true
+    }
+  ]
+}
+```
+
+`access_token` 미포함. SettingsPanel 진입 시 또는 LLMSwitcher 진입 시 호출.
+
+---
+
+### 5.8.6 `DELETE /llm/oauth/accounts/{account_id}` (v0.2.17 신규)
+
+#### 5.8.6.1 응답 (204)
+Body 없음. 삭제 성공.
+
+- 활성 계정 삭제 시: 어댑터 + settings 모두 `auth_mode="api_key"`로 자동 복귀. `active_oauth_account_id=null`
+- 존재하지 않는 `account_id` 삭제 시도 → 404 `OAUTH_ACCOUNT_NOT_FOUND`
 
 ---
 
@@ -733,7 +819,18 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
     "retry_on_refusal": 1,
     "claude": {
       "model": "claude-opus-4-7",
+      "auth_mode": "api_key",
       "api_key": "***MASKED***",
+      "active_oauth_account_id": null,
+      "oauth_accounts": [
+        {
+          "account_id": "550e8400-e29b-41d4-a716-446655440000",
+          "label": "pro-1",
+          "access_token": "***MASKED***",
+          "issued_at": "2026-06-15T14:30:00+09:00",
+          "expires_at": "2027-06-15T14:30:00+09:00"
+        }
+      ],
       "temperature": 1.0,
       "max_tokens": 4096
     },
@@ -786,9 +883,14 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
   "nsfw": {
     "enabled": true,
     "age_verified": true
+  },
+  "_warnings": {
+    "silent_billing_risk": false
   }
 }
 ```
+
+`_warnings.silent_billing_risk` (v0.2.17 신규): OAuth 모드 활성 중인데 `ANTHROPIC_API_KEY` 환경변수가 백엔드 프로세스에 설정되어 있을 때 `true`. 프론트 SettingsPanel 상단에 노란 배너로 노출. anthropic SDK는 명시 인자(`auth_token`)를 우선하므로 실제 silent billing은 발생하지 않으나 사용자 인지 목적.
 
 #### 5.10.2 `PATCH /settings` 요청
 
@@ -2983,14 +3085,26 @@ class BranchFailedPayload(BaseModel):
 
 ```python
 # backend/vnrps/schemas/settings.py
-from pydantic import BaseModel
+from datetime import datetime
+from pydantic import BaseModel, Field
 from typing import Literal
 
 ClaudeModelId = Literal["claude-opus-4-7", "claude-sonnet-4-5", "claude-sonnet-4-6"]
+ClaudeAuthMode = Literal["api_key", "oauth"]  # v0.2.17
+
+class ClaudeOAuthAccount(BaseModel):  # v0.2.17
+    account_id: str               # uuid v4 (서버 생성)
+    label: str                    # 사용자 지정 (pro-1, pro-2 등)
+    access_token: str             # protected (GET /settings에서 마스킹)
+    issued_at: datetime           # 등록 시점
+    expires_at: datetime          # issued_at + 365일
 
 class ClaudeConfig(BaseModel):
     model: ClaudeModelId = "claude-opus-4-7"
+    auth_mode: ClaudeAuthMode = "api_key"                                    # v0.2.17
     api_key: str = ""
+    active_oauth_account_id: str | None = None                                # v0.2.17
+    oauth_accounts: list[ClaudeOAuthAccount] = Field(default_factory=list)    # v0.2.17
     temperature: float = 1.0
     max_tokens: int = 4096
 

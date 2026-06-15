@@ -394,7 +394,7 @@ Refusal Detector: 첫 200자 거부 패턴 매칭?
 ```
 
 **호출 형태 (Claude)**
-- Anthropic Python SDK 사용
+- Anthropic Python SDK (`anthropic>=0.103.0`) 사용
 - 모델 옵션 (v0.2.16 갱신):
   - `claude-opus-4-7` (메인, 기본값) — 라나 캐릭터 연기 최우선, 비용↑
   - `claude-sonnet-4-5` — 균형형, QA 단계에서 비용 절감용
@@ -402,6 +402,15 @@ Refusal Detector: 첫 200자 거부 패턴 매칭?
 - 사용자가 SettingsPanel/LLMSwitcher에서 런타임 전환 (API_SPEC §5.8 `/llm/switch` `target_model`)
 - 모델별 캐시 최소 토큰: Opus 4.7 = 4096, Sonnet 4.5/4.6 = 1024
 - 스트리밍 응답 → Backend가 메타 태그 단위로 파싱·분기
+
+**인증 모드 (v0.2.17 신규, 2026.06.15 Anthropic dual-bucket billing 시행 후)**
+- `api_key` (기본) — `ANTHROPIC_API_KEY` 환경변수 또는 `llm.claude.api_key` 사용 → 정량제 결제 (Console)
+- `oauth` — `claude setup-token` 으로 발급한 Pro 구독 access_token 사용 → Agent SDK 별도 크레딧 풀에서 차감 (Pro $20/mo, 비롤오버)
+- `AsyncAnthropic(auth_token=...)` 직접 호출 — claude-agent-sdk 별도 설치·Agent loop 우회 불필요
+- 사용자가 SettingsPanel "OAuth 계정 관리"에서 N개 계정 등록·활성 선택. LLMSwitcher 인증 그룹에서 런타임 전환
+- 토큰 만료: 발급 후 365일. SettingsPanel UI에 D-N일 배지 + 만료 임박/만료 경고
+- silent billing 차단: OAuth 모드 진입 시 `ANTHROPIC_API_KEY` 환경변수 검출되면 WARNING 로그 + `GET /settings` 응답에 `_warnings.silent_billing_risk: true` 노출 (anthropic SDK는 명시 `auth_token` 인자 우선이라 실제 충돌은 없음)
+- ToS 회색지대 표기: Anthropic 공식 정책상 third-party 제품 제공은 API 키 권장. VNRPS는 single-user 개인 도구라 ordinary individual use 영역으로 해석되나 회색지대 잔존 — SettingsPanel에 "OAuth 모드 사용 시 Anthropic 정책 준수는 사용자 책임" 안내 문구 노출
 
 **호출 형태 (Gemini, fallback)**
 - OLVT의 `gemini_llm.py` 모듈 그대로 이식
@@ -771,8 +780,11 @@ llm:
   retry_on_refusal: 1           # 거부 시 재시도 횟수
 
   claude:
-    model: "claude-opus-4-7"    # v0.2.16: "claude-opus-4-7" | "claude-sonnet-4-5" | "claude-sonnet-4-6"
-    api_key: ""                 # 환경변수 ANTHROPIC_API_KEY 우선
+    model: "claude-opus-4-7"          # v0.2.16: "claude-opus-4-7" | "claude-sonnet-4-5" | "claude-sonnet-4-6"
+    auth_mode: "api_key"              # v0.2.17: "api_key" | "oauth"
+    api_key: ""                       # 환경변수 ANTHROPIC_API_KEY 우선
+    active_oauth_account_id: null     # v0.2.17: oauth_accounts 중 활성 계정 uuid
+    oauth_accounts: []                # v0.2.17: list[ClaudeOAuthAccount], UI로 등록
     temperature: 1.0
     max_tokens: 4096
 

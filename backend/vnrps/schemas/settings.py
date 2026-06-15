@@ -1,14 +1,14 @@
 """설정 모델 — API_SPEC §11.4."""
 
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 # 답변 LLM Claude 모델 식별자 (Dual-Auth + Sonnet plan, 2026-06-04 결정).
 # - Opus 4.7: 기본값. Phase 1 메인 모델.
 # - Sonnet 4.5/4.6: 비용 완화용 옵션. QA 단계 비용 부담 완화 목적.
-# dual-auth(OAuth) 경로는 6.15 dual-bucket billing 도입 이후 별도 작업으로 분리.
 ClaudeModelId = Literal[
     "claude-opus-4-7",
     "claude-sonnet-4-5",
@@ -16,9 +16,34 @@ ClaudeModelId = Literal[
 ]
 
 
+# Dual-Auth 인증 모드 (v0.2.17, 2026-06-15 dual-bucket billing 도입 정합).
+# - "api_key": Anthropic API 키 정량 청구 (기존 방식).
+# - "oauth":  Pro 구독 OAuth 토큰. Agent SDK 크레딧 풀에서 차감.
+#             6.15 이후 dual-bucket billing 도입으로 부분 합법화 (사용자 책임).
+ClaudeAuthMode = Literal["api_key", "oauth"]
+
+
+class ClaudeOAuthAccount(BaseModel):
+    """OAuth 등록 계정 단위 (Pro 구독 1개당 1개).
+
+    - `access_token`은 보호 필드. GET /settings 응답 시 마스킹 처리.
+    - `expires_at`은 `issued_at + 365일` (claude setup-token 발급 토큰 1년 만료).
+    """
+
+    account_id: str           # uuid v4 (서버 생성)
+    label: str                # "pro-1" / "pro-2" 사용자 자유
+    access_token: str         # protected — GET /settings 마스킹 대상
+    issued_at: datetime       # 등록 시점 (서버가 부여)
+    expires_at: datetime      # issued_at + 365일
+
+
 class ClaudeConfig(BaseModel):
     model: ClaudeModelId = "claude-opus-4-7"
+    # v0.2.17 dual-auth 신규 필드.
+    auth_mode: ClaudeAuthMode = "api_key"
     api_key: str = ""
+    active_oauth_account_id: str | None = None
+    oauth_accounts: list[ClaudeOAuthAccount] = Field(default_factory=list)
     temperature: float = 1.0
     max_tokens: int = 4096
 

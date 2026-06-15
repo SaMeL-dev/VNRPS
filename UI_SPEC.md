@@ -1140,9 +1140,23 @@ type MemoryEditorProps = {
 - 토글 2 `suggestions.click_auto_send` (자동 전송 ON/OFF, 기본 OFF, 토글 1 OFF 시 비활성)
 
 **4. AI 모델**
-- 현재 LLM 표기 (provider + 모델명 병기, v0.1.6 갱신): `"Claude · Opus 4.7"` / `"Claude · Sonnet 4.5"` / `"Claude · Sonnet 4.6"` / `"Gemini · 3.1 Pro"`
+- 현재 LLM 표기 (provider + 모델 + 인증/계정 병기, v0.1.7 갱신):
+  - api_key 모드: `"Claude · Opus 4.7 (API)"` / `"Claude · Sonnet 4.6 (API)"`
+  - oauth 모드: `"Claude · Sonnet 4.6 (Pro · pro-1)"` (계정 라벨 표기)
+  - Gemini: `"Gemini · 3.1 Pro"` (auth 무관)
 - "전환" 버튼 → LLMSwitcher 진입
 - API 사용량 (debug_mode 시만): 누적 토큰 / 비용 추정
+
+**4.1 OAuth 계정 관리 (v0.1.7 신규, 2026.06.15 dual-bucket billing 시행 후)**
+- 등록 폼: 라벨 입력 + 토큰 입력(`type="password"`) + "등록" 버튼 → POST /llm/oauth/accounts
+- 인라인 안내: "터미널에서 `claude setup-token` 실행 → 브라우저 인증 → 출력된 토큰을 위 입력란에 붙여넣기"
+- 등록된 계정 카드 리스트:
+  - 라벨 + 잔여 일수 ("D-N일" 형식, `expires_at - now`)
+  - D-30일 이내: 노란 배지(amber). D-7일 이내: 빨간 배지(red). 만료 시: 빨간 배지 + 라디오 비활성
+  - 활성 표시: 체크 아이콘 또는 "활성" 배지
+  - "삭제" 버튼 → ConfirmDialog → DELETE /llm/oauth/accounts/{id}
+- ToS 안내 (서브섹션 최하단): "OAuth 모드 사용 시 Anthropic 정책 준수는 사용자 책임"
+- 패널 최상단 silent_billing_risk 배너 (조건부, `_warnings.silent_billing_risk=true` 시): "ANTHROPIC_API_KEY 환경변수 감지 — OAuth 모드에서도 anthropic SDK는 명시 auth_token을 우선하나 인지 필요"
 
 **5. 디버그**
 - `debug.enabled` 토글 (기본 OFF)
@@ -1269,18 +1283,23 @@ type SettingsContextValue = {
   - ◉ Claude Opus 4.7 — "최고 품질, 비용↑"
   - ○ Claude Sonnet 4.5 — "균형형, 비용↓ (QA용)"
   - ○ Claude Sonnet 4.6 — "균형형 최신, 비용↓ (QA용)"
+- **인증 모드 Radio 그룹** (v0.1.7 신규, provider=claude 선택 시만 노출):
+  - ◉ API 키 — "Console 정량제 결제"
+  - ○ Pro · pro-1 (D-348일) — "Pro 구독 풀에서 차감, 등록된 OAuth 계정마다 한 항목"
+  - 등록된 OAuth 계정이 없으면 안내문만: "OAuth 계정 미등록 — SettingsPanel에서 등록"
+  - 만료된 계정은 비활성 표시 + 라디오 선택 불가
 - 변경 범위 Radio (v0.1.3 갱신, ARCHITECTURE §3.4.1 / §4.6.1 정합):
   - ◉ 이 씬에 한정 (`scope: "scene"`) — "5턴 후 또는 다음날 시작 시 Claude로 자동 복귀"
   - ○ 영구 변경 (`scope: "permanent"`) — "config.yaml에 저장, 사용자 명시 재전환 시까지 유지"
-  - **scope 토글 비활성 조건** (v0.1.6 신규): Claude 모델을 변경하면 scope 토글이 disabled 상태가 되고 "모델 변경 시 영구 적용" 배지로 고정. provider만 변경 시 기존 동작 유지
+  - **scope 토글 비활성 조건** (v0.1.6 → v0.1.7 확장): Claude 모델 또는 인증 모드를 변경하면 scope 토글이 disabled 상태가 되고 "영구 적용" 배지로 고정. provider만 변경 시 기존 동작 유지
 - 푸터: pill-ghost "취소" + pill-primary "전환"
 
 **API 매핑**
-- 전환 시: `POST /llm/switch` (body: `{ target_provider, target_model?, scope? }`, API_SPEC §5.8 정합)
-  - `target_model`은 provider=claude일 때만 의미. 미지정 시 현재 모델 유지
-  - `target_model` 지정 시 `scope`는 항상 `permanent` 강제 (백엔드에서 적용)
-- 응답의 `active_model`을 받아 SettingsContext.claudeModel 갱신
-- 활성 LLM 표기 갱신 (`scene_state.active_llm` + 모델명 함께)
+- 전환 시: `POST /llm/switch` (body: `{ target_provider, target_model?, target_auth_mode?, target_oauth_account_id?, scope? }`, API_SPEC §5.8 정합)
+  - `target_model` / `target_auth_mode` / `target_oauth_account_id`는 provider=claude일 때만 의미. 미지정 시 현재 값 유지
+  - 위 3종 중 하나라도 지정 시 `scope`는 항상 `permanent` 강제 (백엔드에서 적용)
+- 응답의 `active_model` / `active_auth_mode` / `active_oauth_account_label`을 받아 SettingsContext 갱신
+- 활성 LLM 표기 갱신 (provider + 모델 + 인증/계정 라벨 함께)
 
 **거부 감지 케이스 다이얼로그**
 - SSE `refusal_detected` 후 retry 1회까지 자동, 재거부 시 `turn_paused` 이벤트

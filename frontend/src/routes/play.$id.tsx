@@ -33,7 +33,7 @@ import { toast } from "sonner";
 import SettingsPanel from "../components/SettingsPanel";
 import LLMSwitcher, { RefusalDialog } from "../components/LLMSwitcher";
 import DebugConsole, { useDebugConsoleData } from "../components/DebugConsole";
-import type { ActiveProvider, ClaudeModelId } from "../contexts/SettingsContext";
+import type { ActiveProvider, ClaudeModelId, ClaudeAuthMode } from "../contexts/SettingsContext";
 
 export const Route = createFileRoute("/play/$id")({
   component: Play,
@@ -1384,9 +1384,24 @@ export default function Play() {
         onClose={() => setLlmSwitcherOpen(false)}
         currentProvider={settings.activeProvider}
         currentClaudeModel={settings.claudeModel}
-        onSwitched={(newProvider: ActiveProvider, newModel?: ClaudeModelId) => {
+        currentAuthMode={settings.claudeAuthMode}
+        currentOAuthAccountLabel={
+          settings.claudeAuthMode === "oauth"
+            ? (settings.claudeOAuthAccounts.find(
+                (a) => a.accountId === settings.activeOAuthAccountId
+              )?.label ?? undefined)
+            : undefined
+        }
+        oauthAccounts={settings.claudeOAuthAccounts}
+        onSwitched={(
+          newProvider: ActiveProvider,
+          newModel?: ClaudeModelId,
+          newAuthMode?: ClaudeAuthMode,
+          newOAuthAccountLabel?: string
+        ) => {
           const delta: Parameters<typeof updateSettings>[0] = { activeProvider: newProvider };
           if (newModel !== undefined) delta.claudeModel = newModel;
+          if (newAuthMode !== undefined) delta.claudeAuthMode = newAuthMode;
           updateSettings(delta);
           // 표시 레이블 생성
           const modelLabels: Record<string, string> = {
@@ -1394,10 +1409,19 @@ export default function Play() {
             "claude-sonnet-4-5": "Claude Sonnet 4.5",
             "claude-sonnet-4-6": "Claude Sonnet 4.6",
           };
-          const label =
-            newProvider === "claude"
-              ? (newModel ? (modelLabels[newModel] ?? newModel) : "Claude")
-              : "Gemini 3.1 Pro";
+          let label: string;
+          if (newProvider === "claude") {
+            const modelPart = newModel ? (modelLabels[newModel] ?? newModel) : "Claude";
+            if (newAuthMode === "oauth" && newOAuthAccountLabel) {
+              label = `${modelPart} (Pro · ${newOAuthAccountLabel})`;
+            } else if (newAuthMode === "api_key") {
+              label = `${modelPart} (API)`;
+            } else {
+              label = modelPart;
+            }
+          } else {
+            label = "Gemini 3.1 Pro";
+          }
           showToast(`LLM이 ${label}로 전환됐습니다.`, 3000);
         }}
         sessionId={settings.sessionId}

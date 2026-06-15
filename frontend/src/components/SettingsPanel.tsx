@@ -22,9 +22,10 @@
 import { useState, useEffect, useCallback } from "react";
 import { X, Volume2, Image as ImageIcon, MessageSquare,
          Cpu, Bug, Monitor, Trash2, ChevronDown, ChevronRight,
-         TerminalSquare } from "lucide-react";
+         TerminalSquare, AlertTriangle, Key, CheckCircle2,
+         Clock, Trash } from "lucide-react";
 import { useSettings } from "../contexts/SettingsContext";
-import type { ActiveProvider, ClaudeModelId } from "../contexts/SettingsContext";
+import type { ActiveProvider, ClaudeModelId, ClaudeAuthMode, ClaudeOAuthAccount } from "../contexts/SettingsContext";
 import LLMSwitcher from "./LLMSwitcher";
 
 // ---- Props (UI_SPEC §6.10) ----
@@ -148,10 +149,20 @@ export default function SettingsPanel({
   onClose,
   onOpenDebugConsole,
 }: SettingsPanelProps) {
-  const { settings, patch } = useSettings();
+  const { settings, patch, silentBillingRisk } = useSettings();
 
   // LLMSwitcher 다이얼로그 열림 여부
   const [llmSwitcherOpen, setLlmSwitcherOpen] = useState(false);
+
+  // OAuth 계정 등록 폼 상태
+  const [oauthFormOpen, setOauthFormOpen] = useState(false);
+  const [oauthFormLabel, setOauthFormLabel] = useState("");
+  const [oauthFormToken, setOauthFormToken] = useState("");
+  const [oauthFormLoading, setOauthFormLoading] = useState(false);
+  const [oauthFormError, setOauthFormError] = useState<string | null>(null);
+
+  // OAuth 계정 삭제 확인 대상 ID
+  const [oauthDeleteTargetId, setOauthDeleteTargetId] = useState<string | null>(null);
 
   // 위험 작업 확인 다이얼로그 상태
   const [dangerDialog, setDangerDialog] = useState<{
@@ -243,16 +254,92 @@ export default function SettingsPanel({
 
   // ---- LLM 전환 완료 ----
   const handleLlmSwitched = useCallback(
-    (newProvider: ActiveProvider, newModel?: ClaudeModelId) => {
+    (
+      newProvider: ActiveProvider,
+      newModel?: ClaudeModelId,
+      newAuthMode?: ClaudeAuthMode,
+      _newOAuthLabel?: string
+    ) => {
       // SettingsContext 낙관적 갱신 (API 호출은 LLMSwitcher 내부에서 완료)
       const delta: Parameters<typeof patch>[0] = { activeProvider: newProvider };
-      // 백엔드가 active_model을 응답에 포함한 경우만 갱신
-      if (newModel !== undefined) {
-        delta.claudeModel = newModel;
-      }
+      if (newModel !== undefined) delta.claudeModel = newModel;
+      if (newAuthMode !== undefined) delta.claudeAuthMode = newAuthMode;
       void patch(delta);
     },
     [patch]
+  );
+
+  // ---- OAuth 계정 등록 (POST /llm/oauth/accounts) ----
+  const handleOauthRegister = useCallback(async () => {
+    if (!oauthFormLabel.trim() || !oauthFormToken.trim()) {
+      setOauthFormError("라벨과 토큰을 모두 입력해주세요.");
+      return;
+    }
+    setOauthFormLoading(true);
+    setOauthFormError(null);
+    try {
+      const res = await fetch("/llm/oauth/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ label: oauthFormLabel.trim(), token: oauthFormToken.trim() }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        setOauthFormError(String(err?.detail ?? "등록 실패"));
+        return;
+      }
+      const data: {
+        account_id: string;
+        label: string;
+        issued_at: string;
+        expires_at: string;
+        active: boolean;
+      } = await res.json();
+      const newAccount: ClaudeOAuthAccount = {
+        accountId: data.account_id,
+        label: data.label,
+        issuedAt: data.issued_at,
+        expiresAt: data.expires_at,
+        active: data.active,
+      };
+      // SettingsContext에 낙관적 추가
+      void patch({
+        claudeOAuthAccounts: [...settings.claudeOAuthAccounts, newAccount],
+      });
+      setOauthFormLabel("");
+      setOauthFormToken("");
+      setOauthFormOpen(false);
+    } catch {
+      setOauthFormError("네트워크 오류가 발생했습니다.");
+    } finally {
+      setOauthFormLoading(false);
+    }
+  }, [oauthFormLabel, oauthFormToken, patch, settings.claudeOAuthAccounts]);
+
+  // ---- OAuth 계정 삭제 (DELETE /llm/oauth/accounts/{id}) ----
+  const handleOauthDelete = useCallback(
+    async (accountId: string) => {
+      try {
+        await fetch(`/llm/oauth/accounts/${accountId}`, { method: "DELETE" });
+        // SettingsContext에서 낙관적 제거
+        void patch({
+          claudeOAuthAccounts: settings.claudeOAuthAccounts.filter(
+            (a) => a.accountId !== accountId
+          ),
+          // 삭제된 계정이 활성이면 api_key로 폴백
+          ...(settings.activeOAuthAccountId === accountId && {
+            activeOAuthAccountId: null,
+            claudeAuthMode: "api_key",
+          }),
+        });
+      } catch {
+        // 삭제 실패 시 조용히 무시 (UI 상태는 유지)
+        console.warn("[SettingsPanel] OAuth 계정 삭제 실패:", accountId);
+      } finally {
+        setOauthDeleteTargetId(null);
+      }
+    },
+    [patch, settings.claudeOAuthAccounts, settings.activeOAuthAccountId]
   );
 
   // ---- 사이드바 기본 상태 (localStorage) ----
@@ -314,16 +401,28 @@ export default function SettingsPanel({
 
   if (!isOpen) return null;
 
-  // provider + model 조합 표기 (e.g. "Claude · Sonnet 4.6", "Gemini · 3.1 Pro")
+  // provider + model + 인증 조합 표기 (v0.2.16 — 인증/계정 라벨 병기)
   const claudeModelShortName: Record<string, string> = {
     "claude-opus-4-7": "Opus 4.7",
     "claude-sonnet-4-5": "Sonnet 4.5",
     "claude-sonnet-4-6": "Sonnet 4.6",
   };
-  const providerLabel =
-    settings.activeProvider === "claude"
-      ? `Claude · ${claudeModelShortName[settings.claudeModel] ?? settings.claudeModel}`
-      : "Gemini · 3.1 Pro";
+
+  let providerLabel: string;
+  if (settings.activeProvider === "claude") {
+    const modelPart = claudeModelShortName[settings.claudeModel] ?? settings.claudeModel;
+    if (settings.claudeAuthMode === "oauth") {
+      const activeAccount = settings.claudeOAuthAccounts.find(
+        (a) => a.accountId === settings.activeOAuthAccountId
+      );
+      const accountLabel = activeAccount?.label ?? "OAuth";
+      providerLabel = `Claude · ${modelPart} (Pro · ${accountLabel})`;
+    } else {
+      providerLabel = `Claude · ${modelPart} (API)`;
+    }
+  } else {
+    providerLabel = "Gemini · 3.1 Pro";
+  }
 
   return (
     <>
@@ -361,6 +460,25 @@ export default function SettingsPanel({
 
         {/* ===== 패널 바디 ===== */}
         <div className="flex-1 px-6 py-6 space-y-7">
+
+          {/* ---- silent_billing_risk 배너 (v0.2.16 — 패널 최상단) ---- */}
+          {silentBillingRisk && (
+            <div
+              className="flex items-start gap-3 rounded-[14px] border border-amber-300
+                          bg-amber-50 px-4 py-3"
+            >
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <p className="text-[13px] font-medium text-amber-800 leading-tight">
+                  ANTHROPIC_API_KEY 환경변수 감지
+                </p>
+                <p className="text-[12px] text-amber-700 mt-0.5 leading-snug">
+                  OAuth 모드에서도 API 키로 청구될 위험이 있습니다.
+                  환경변수를 제거하거나 백엔드 설정을 확인하세요.
+                </p>
+              </div>
+            </div>
+          )}
 
           {/* ---- 1. 음성 (TTS) ---- */}
           <Section icon={<Volume2 className="h-3.5 w-3.5" />} title="음성 (TTS)">
@@ -472,6 +590,217 @@ export default function SettingsPanel({
               </button>
             </div>
           </Section>
+
+          {/* ---- 4-1. OAuth 계정 관리 (provider=claude 시 표시) ---- */}
+          {settings.activeProvider === "claude" && (
+            <>
+              <Divider />
+              <Section icon={<Key className="h-3.5 w-3.5" />} title="OAuth 계정 관리">
+
+                {/* 인라인 안내 */}
+                <div
+                  className="rounded-[12px] border border-black/8 bg-black/2 px-4 py-3
+                              text-[12px] text-[#636363] leading-relaxed space-y-1"
+                >
+                  <p className="font-medium text-[#3e3e3e]">OAuth 토큰 발급 방법</p>
+                  <p>
+                    터미널에서{" "}
+                    <code
+                      className="bg-black/8 rounded px-1 py-0.5 text-[11px] font-mono"
+                    >
+                      claude setup-token
+                    </code>{" "}
+                    실행 → 브라우저 인증 → 출력된 토큰을 아래 입력란에 붙여넣기
+                  </p>
+                </div>
+
+                {/* 등록된 계정 카드 리스트 */}
+                {settings.claudeOAuthAccounts.length > 0 && (
+                  <div className="space-y-2">
+                    {settings.claudeOAuthAccounts.map((acc) => {
+                      const daysLeft = Math.ceil(
+                        (new Date(acc.expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24)
+                      );
+                      const isExpired = daysLeft <= 0;
+                      const isActive =
+                        settings.claudeAuthMode === "oauth" &&
+                        settings.activeOAuthAccountId === acc.accountId;
+                      const showDeleteConfirm = oauthDeleteTargetId === acc.accountId;
+
+                      return (
+                        <div
+                          key={acc.accountId}
+                          className={`rounded-[14px] border px-4 py-3 space-y-2
+                                      ${isActive
+                                        ? "border-[#007aff]/40 bg-[#007aff]/5"
+                                        : "border-black/10 bg-white/60"}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              {/* 활성 표시 */}
+                              {isActive && (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-[#007aff] shrink-0" />
+                              )}
+                              <span className="text-[13px] font-medium text-[#000000] truncate">
+                                {acc.label}
+                              </span>
+                              {isActive && (
+                                <span
+                                  className="shrink-0 text-[10px] font-medium text-[#007aff]
+                                             bg-[#007aff]/10 rounded-full px-2 py-0.5"
+                                >
+                                  활성
+                                </span>
+                              )}
+                            </div>
+
+                            {/* 삭제 버튼 */}
+                            {!showDeleteConfirm ? (
+                              <button
+                                onClick={() => setOauthDeleteTargetId(acc.accountId)}
+                                aria-label="계정 삭제"
+                                className="h-7 w-7 rounded-full hover:bg-red-50 flex items-center
+                                           justify-center transition-colors shrink-0"
+                              >
+                                <Trash className="h-3.5 w-3.5 text-[#636363] hover:text-red-500" />
+                              </button>
+                            ) : (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  onClick={() => void handleOauthDelete(acc.accountId)}
+                                  className="text-[11px] font-medium text-red-600
+                                             hover:text-red-700 px-2 py-1 rounded-full
+                                             hover:bg-red-50 transition-colors"
+                                >
+                                  삭제
+                                </button>
+                                <button
+                                  onClick={() => setOauthDeleteTargetId(null)}
+                                  className="text-[11px] text-[#636363] px-2 py-1 rounded-full
+                                             hover:bg-black/5 transition-colors"
+                                >
+                                  취소
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* 만료 배지 */}
+                          <div className="flex items-center gap-1.5">
+                            <Clock className="h-3 w-3 text-[#636363] shrink-0" />
+                            {isExpired ? (
+                              <span
+                                className="text-[11px] font-medium text-red-600
+                                           bg-red-50 rounded-full px-2 py-0.5"
+                              >
+                                만료됨
+                              </span>
+                            ) : daysLeft <= 7 ? (
+                              <span
+                                className="text-[11px] font-medium text-red-600
+                                           bg-red-50 rounded-full px-2 py-0.5"
+                              >
+                                D-{daysLeft}일 후 만료
+                              </span>
+                            ) : daysLeft <= 30 ? (
+                              <span
+                                className="text-[11px] font-medium text-amber-700
+                                           bg-amber-50 rounded-full px-2 py-0.5"
+                              >
+                                D-{daysLeft}일 후 만료
+                              </span>
+                            ) : (
+                              <span className="text-[11px] text-[#636363]">
+                                D-{daysLeft}일 후 만료
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* 계정 등록 폼 */}
+                {oauthFormOpen ? (
+                  <div
+                    className="rounded-[14px] border border-[#007aff]/30 bg-[#007aff]/3
+                                px-4 py-4 space-y-3"
+                  >
+                    <p className="text-[12px] font-medium text-[#3e3e3e]">새 OAuth 계정 등록</p>
+
+                    <div className="space-y-2">
+                      <input
+                        type="text"
+                        value={oauthFormLabel}
+                        onChange={(e) => setOauthFormLabel(e.target.value)}
+                        placeholder="계정 라벨 (예: pro-1, 개인계정)"
+                        className="w-full rounded-[10px] border border-black/10 bg-white/80
+                                   px-3 py-2 text-[13px] outline-none
+                                   focus:border-[#007aff] transition-colors"
+                      />
+                      <input
+                        type="password"
+                        value={oauthFormToken}
+                        onChange={(e) => setOauthFormToken(e.target.value)}
+                        placeholder="OAuth 토큰 붙여넣기"
+                        className="w-full rounded-[10px] border border-black/10 bg-white/80
+                                   px-3 py-2 text-[13px] outline-none font-mono
+                                   focus:border-[#007aff] transition-colors"
+                      />
+                    </div>
+
+                    {oauthFormError && (
+                      <p className="text-[12px] text-red-500">{oauthFormError}</p>
+                    )}
+
+                    <div className="flex justify-end gap-2">
+                      <button
+                        onClick={() => {
+                          setOauthFormOpen(false);
+                          setOauthFormLabel("");
+                          setOauthFormToken("");
+                          setOauthFormError(null);
+                        }}
+                        className="pill-ghost text-[13px]"
+                        disabled={oauthFormLoading}
+                      >
+                        취소
+                      </button>
+                      <button
+                        onClick={() => void handleOauthRegister()}
+                        className="pill-primary flex items-center gap-1.5"
+                        disabled={oauthFormLoading}
+                      >
+                        {oauthFormLoading && (
+                          <span
+                            className="inline-block h-3.5 w-3.5 rounded-full border-2
+                                       border-white/50 border-t-white animate-spin"
+                          />
+                        )}
+                        등록
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setOauthFormOpen(true)}
+                    className="w-full flex items-center justify-center gap-2 rounded-[14px]
+                               border border-dashed border-[#007aff]/40 px-4 py-3
+                               text-[13px] font-medium text-[#007aff]
+                               hover:bg-[#007aff]/5 transition-colors"
+                  >
+                    + OAuth 계정 추가
+                  </button>
+                )}
+
+                {/* ToS 안내 */}
+                <p className="text-[11px] text-[#636363] leading-relaxed">
+                  OAuth 모드 사용 시 Anthropic 이용 약관 준수는 사용자 책임입니다.
+                </p>
+              </Section>
+            </>
+          )}
 
           <Divider />
 
@@ -636,6 +965,15 @@ export default function SettingsPanel({
         onClose={() => setLlmSwitcherOpen(false)}
         currentProvider={settings.activeProvider}
         currentClaudeModel={settings.claudeModel}
+        currentAuthMode={settings.claudeAuthMode}
+        currentOAuthAccountLabel={
+          settings.claudeAuthMode === "oauth"
+            ? (settings.claudeOAuthAccounts.find(
+                (a) => a.accountId === settings.activeOAuthAccountId
+              )?.label ?? undefined)
+            : undefined
+        }
+        oauthAccounts={settings.claudeOAuthAccounts}
         onSwitched={handleLlmSwitched}
         sessionId={settings.sessionId}
         storyId={settings.storyId}
