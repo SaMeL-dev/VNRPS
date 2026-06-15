@@ -29,6 +29,7 @@
 import { useState } from "react";
 import { X, CheckCircle2 } from "lucide-react";
 import type { ActiveProvider, ClaudeModelId, ClaudeAuthMode, ClaudeOAuthAccount } from "../contexts/SettingsContext";
+import { extractErrorMessage } from "./SettingsPanel";
 
 // ---- Claude 모델 메타 정보 ----
 interface ClaudeModelMeta {
@@ -189,7 +190,7 @@ export default function LLMSwitcher({
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({ detail: res.statusText }));
-        setErrorMsg(String(errData?.detail ?? "전환 실패"));
+        setErrorMsg(extractErrorMessage(errData) ?? "전환 실패");
         return;
       }
 

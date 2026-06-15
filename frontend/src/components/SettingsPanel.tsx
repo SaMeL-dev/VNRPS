@@ -36,6 +36,29 @@ export interface SettingsPanelProps {
   onOpenDebugConsole?: () => void;
 }
 
+/**
+ * FastAPI 에러 응답에서 사용자 표시용 메시지 추출.
+ * - 커스텀 400/404: detail = { error: { code, stage, message } } → message 반환
+ * - pydantic 422: detail = [{ type, loc, msg, ... }] → 첫 항목의 loc/msg 조합 반환
+ * - 그 외: detail이 문자열이면 그대로, 아니면 null (호출자가 fallback 처리)
+ */
+export function extractErrorMessage(err: unknown): string | null {
+  if (err == null || typeof err !== "object") return null;
+  const detail = (err as { detail?: unknown }).detail;
+  if (detail == null) return null;
+  if (typeof detail === "string") return detail;
+  // pydantic 422 — 배열
+  if (Array.isArray(detail) && detail.length > 0) {
+    const first = detail[0] as { loc?: unknown[]; msg?: string };
+    const field = Array.isArray(first.loc) ? first.loc.slice(1).join(".") : "";
+    return field ? `${field}: ${first.msg ?? "검증 실패"}` : (first.msg ?? "검증 실패");
+  }
+  // 커스텀 400/404 — { error: { message } }
+  const errorObj = (detail as { error?: { message?: string } }).error;
+  if (errorObj && typeof errorObj.message === "string") return errorObj.message;
+  return null;
+}
+
 // ---- 세션 삭제 확인 다이얼로그 ----
 interface DangerConfirmProps {
   isOpen: boolean;
@@ -281,11 +304,14 @@ export default function SettingsPanel({
       const res = await fetch("/llm/oauth/accounts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label: oauthFormLabel.trim(), token: oauthFormToken.trim() }),
+        body: JSON.stringify({
+          label: oauthFormLabel.trim(),
+          access_token: oauthFormToken.trim(),
+        }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: res.statusText }));
-        setOauthFormError(String(err?.detail ?? "등록 실패"));
+        setOauthFormError(extractErrorMessage(err) ?? "등록 실패");
         return;
       }
       const data: {
