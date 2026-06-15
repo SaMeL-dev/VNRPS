@@ -184,6 +184,8 @@ interface TurnsHistoryResponse {
     day: number;
     time_of_day: string;
     image_url: string | null;
+    audio_url: string | null;
+    suggestions: string[];
     edited_by_user: boolean;
   }>;
 }
@@ -207,6 +209,13 @@ export default function Play() {
   // 입력창
   const [inputText, setInputText] = useState("");
   const [isInputDisabled, setIsInputDisabled] = useState(false);
+
+  // 세션별 입력창 드래프트 캐시 (QA 5라운드 UX 회귀):
+  // 세션 A에서 작성하던 텍스트는 세션 B로 이동 시 사라져야 하고,
+  // 다시 세션 A로 복귀 시 그대로 복구되어야 한다.
+  // sessionId → 작성 중 텍스트 매핑. 컴포넌트 수명 동안만 유지(새로고침 시 자연 폐기).
+  const inputDraftsRef = useRef<Map<string, string>>(new Map());
+  const previousSessionIdRef = useRef<string | null>(null);
 
   // 추천답변
   const [currentSuggestions, setCurrentSuggestions] = useState<string[]>([]);
@@ -658,6 +667,24 @@ export default function Play() {
   // ---- 진입 시 GET /scene/state (S-09 regen_state 복원 포함) ----
 
   useEffect(() => {
+    // 입력창 드래프트 캐시 처리 (QA 5라운드):
+    // 1) 이전 세션의 inputText를 Map에 저장
+    // 2) 새 세션 진입 시 Map에서 복원(없으면 빈 문자열)
+    const prevSession = previousSessionIdRef.current;
+    if (prevSession && prevSession !== settings.sessionId) {
+      inputDraftsRef.current.set(prevSession, inputText);
+    }
+    const restored = inputDraftsRef.current.get(settings.sessionId) ?? "";
+    setInputText(restored);
+    previousSessionIdRef.current = settings.sessionId;
+    // textarea 높이는 다음 paint에서 자동 grow 핸들러가 처리
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+      if (restored) {
+        textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 160)}px`;
+      }
+    }
+
     void (async () => {
       try {
         // 세션 전환 시 이전 세션 잔상 제거 (QA 4-1: 같은 /play 경로 재진입 시 리마운트 없음)
@@ -701,6 +728,11 @@ export default function Play() {
           });
           if (turnsRes.ok) {
             const hist: TurnsHistoryResponse = await turnsRes.json();
+            console.debug("[Play] /scene/turns 응답:", {
+              session: settings.sessionId,
+              total: hist.total,
+              turn_ids: hist.turns.map((t) => t.turn_id),
+            });
             const rebuilt: TurnEntry[] = [];
             for (const t of hist.turns) {
               // 한 row = (사용자 입력 + 라나 응답). user_input이 있으면 사용자 버블 분리.
@@ -721,11 +753,19 @@ export default function Play() {
                 images: t.image_url
                   ? [{ url: t.image_url, placeholderIndex: 0, arrivedAfterComplete: false }]
                   : [],
-                suggestions: [],
+                suggestions: t.suggestions ?? [],
                 isStreaming: false,
               });
             }
             setTurns(rebuilt);
+
+            // QA 5-6: 마지막 LLM 턴 suggestions를 Composer 영역에 복원
+            const lastWithSuggestions = [...hist.turns]
+              .reverse()
+              .find((t) => (t.suggestions ?? []).length > 0);
+            if (lastWithSuggestions) {
+              setCurrentSuggestions(lastWithSuggestions.suggestions);
+            }
           } else if (data.last_text) {
             // 폴백: 히스토리 엔드포인트 실패 시 마지막 턴만이라도 표시
             setTurns([
@@ -761,6 +801,113 @@ export default function Play() {
         console.warn("[Play] /scene/state 실패:", err);
       }
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storyId, settings.sessionId]);
+
+  // ---- 0턴 opening 자산 도착 폴링 (QA 5라운드 3차 후속) ----
+  //
+  // POST /sessions·GET /scene/state는 opening_assets를 fire-and-forget으로 호출하므로
+  // 첫 GET /scene/turns 시점에 ComfyUI 5–10s가 끝나지 않아 image_url=null로 도착.
+  // SSE 흐름이 없는 새 세션 진입 직후 자동 보충을 위해 짧은 폴링으로 자산 도착 감지.
+  //
+  // 종료 조건: 0턴 character의 image·audio가 둘 다 도착하거나 max attempts 도달.
+  // 세션 전환 시 cleanup.
+  useEffect(() => {
+    let attempts = 0;
+    const maxAttempts = 12; // 약 60초 (5s * 12)
+    let stopped = false;
+
+    const interval = setInterval(async () => {
+      attempts += 1;
+      if (stopped || attempts > maxAttempts) {
+        clearInterval(interval);
+        return;
+      }
+
+      // 현재 state에 0턴 character가 있고 이미지·오디오 둘 다 채워졌으면 폴링 종료
+      // (state 직접 참조 시 stale closure 위험 → 매 호출마다 setTurns 함수형으로 검사)
+      let shouldFetch = false;
+      setTurns((prev) => {
+        const turn0 = prev.find((t) => t.turnId === 0 && t.role !== "user");
+        // 0턴 자체가 없으면 폴링 대상 아님 — fetch 안 함
+        if (!turn0) {
+          shouldFetch = false;
+          return prev;
+        }
+        const hasImage = turn0.images.length > 0;
+        // audio 정보는 turn entry에 직접 없음 → 우선 image 기준으로만 종료 판정.
+        // audio는 cache에 있으면 듣기 버튼이 자동 fetch 폴백.
+        if (hasImage) {
+          shouldFetch = false;
+          stopped = true;
+          return prev;
+        }
+        shouldFetch = true;
+        return prev;
+      });
+
+      if (!shouldFetch) {
+        if (stopped) clearInterval(interval);
+        return;
+      }
+
+      try {
+        const res = await fetch("/scene/turns", {
+          headers: {
+            "X-User-Id": settings.userId,
+            "X-Session-Id": settings.sessionId,
+            "X-Story-Id": storyId,
+          },
+        });
+        if (!res.ok) return;
+        const hist: TurnsHistoryResponse = await res.json();
+        const t0 = hist.turns.find((t) => t.turn_id === 0);
+        // 회귀 차단 (Playwright 실측 — 옛 세션에서 폴링이 60초 동안 무한 호출됨):
+        // (1) turn 0 자체가 없으면 폴링 의미 X
+        // (2) turn 0의 user_input이 non-empty면 옛 세션 (opening 자리에 사용자 첫
+        //     입력이 점유). opening 자산 도착할 일 없음 → 즉시 종료
+        if (!t0) {
+          stopped = true;
+          clearInterval(interval);
+          return;
+        }
+        if (t0.user_input && t0.user_input.trim()) {
+          stopped = true;
+          clearInterval(interval);
+          return;
+        }
+        if (t0.image_url) {
+          setTurns((prev) =>
+            prev.map((entry) =>
+              entry.turnId === 0 && entry.role !== "user"
+                ? {
+                    ...entry,
+                    images:
+                      entry.images.length > 0
+                        ? entry.images
+                        : [
+                            {
+                              url: t0.image_url as string,
+                              placeholderIndex: 0,
+                              arrivedAfterComplete: true,
+                            },
+                          ],
+                  }
+                : entry
+            )
+          );
+          stopped = true;
+          clearInterval(interval);
+        }
+      } catch (err) {
+        console.debug("[Play] opening 자산 폴링 실패:", err);
+      }
+    }, 5000);
+
+    return () => {
+      stopped = true;
+      clearInterval(interval);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storyId, settings.sessionId]);
 
@@ -1226,7 +1373,13 @@ export default function Play() {
                   isLastLlm={isLastLlm}
                   audioPlaying={audioQueue.currentTurnId === turn.turnId && audioQueue.playing}
                   audioDuration={audioQueue.currentFragmentDuration ?? undefined}
-                  onReplay={() => audioQueue.replayTurn(turn.turnId)}
+                  onReplay={() =>
+                    audioQueue.replayTurn(turn.turnId, {
+                      storyId,
+                      userId: settings.userId,
+                      sessionId: settings.sessionId,
+                    })
+                  }
                   onStop={() => audioQueue.stop()}
                 />
               )}

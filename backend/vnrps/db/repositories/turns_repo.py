@@ -42,6 +42,32 @@ class TurnsRepository:
         await self._session.flush()
         return next_id
 
+    async def add_with_id(
+        self,
+        turn_id: int,
+        session_id: str,
+        user_input: str,
+        assistant_response: str,
+        assistant_response_raw: str,
+        day: int,
+        time_of_day: str,
+        active_provider: str,
+    ) -> int:
+        """turn_id를 명시 지정해 INSERT (오프닝 turn_id=0 회복용)."""
+        turn = Turn(
+            turn_id=turn_id,
+            session_id=session_id,
+            user_input=user_input,
+            assistant_response=assistant_response,
+            assistant_response_raw=assistant_response_raw,
+            day=day,
+            time_of_day=time_of_day,
+            active_provider=active_provider,
+        )
+        self._session.add(turn)
+        await self._session.flush()
+        return turn_id
+
     async def get(self, session_id: str, turn_id: int) -> Optional[dict]:
         stmt = select(Turn).where(
             Turn.session_id == session_id, Turn.turn_id == turn_id

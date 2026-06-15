@@ -33,7 +33,7 @@ export default function SceneRenderer({ images }: SceneRendererProps) {
           <img
             src={img.url}
             alt={`씬 이미지 ${img.placeholderIndex}`}
-            className="w-full rounded-[16px] object-cover aspect-video"
+            className="w-full h-auto rounded-[16px] object-contain"
             loading="lazy"
           />
         </div>

@@ -18,6 +18,7 @@ SPEC.md S-17 ~ S-20 정합.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 import uuid
@@ -31,6 +32,8 @@ from vnrps.api.deps import get_services
 from vnrps.api.scene import _active_sessions
 from vnrps.db.repositories.sessions_repo import SessionsRepository
 from vnrps.db.repositories.turns_repo import TurnsRepository
+from vnrps.orchestrator import generate_opening_assets
+from vnrps.parser.meta_tags import strip_all_meta_tags
 from vnrps.schemas.session import (
     SessionCreateRequest,
     SessionCreateResponse,
@@ -357,20 +360,47 @@ async def create_session(
         # 기존엔 GET /scene/state의 session_meta is None 분기에서만 삽입됐는데, POST가
         # sessions row를 먼저 만들어 그 분기를 못 타 새 세션이 빈 화면이었음.
         # increment_turn_count는 호출하지 않음 → turn_count는 0 유지(빈 세션 재사용 정합).
+        #
+        # QA 5라운드: assistant_response에는 메타 태그 제거된 cleaned 텍스트 저장.
+        # raw 메타 태그가 본문에 그대로 노출되던 UI 버그 + working_context에 들어가
+        # LLM API가 alternation/형식 패턴에 반응하던 회귀 두 건 동시 해소.
+        # assistant_response_raw에는 원본 보존(GET /scene/turns SUGGESTIONS 복원용).
         opening = svc.story_loader.get_opening_scene(story_id)
+        opening_scheduled = False
         if opening:
             turns_repo = TurnsRepository(db)
-            await turns_repo.add(
+            await turns_repo.add_with_id(
+                turn_id=0,
                 session_id=new_session_id,
                 user_input="",
-                assistant_response=opening,
+                assistant_response=strip_all_meta_tags(opening),
                 assistant_response_raw=opening,
                 day=1,
                 time_of_day="오후",
                 active_provider="system",
             )
+            opening_scheduled = True
 
         await db.commit()
+
+    # ── opening 자산 백그라운드 생성 (메타 태그 효과 — 이미지·TTS, QA 5라운드 후속) ──
+    # DB commit이 끝난 뒤 fire-and-forget으로 ComfyUI/TTS 호출.
+    # GET /scene/turns가 디스크의 0.png / 0.wav 존재 여부로 url 부여 → 첫 진입 또는
+    # 새로고침 시 자연 표시. 응답은 즉시 반환.
+    if opening_scheduled and opening:
+        asyncio.create_task(
+            generate_opening_assets(
+                image_adapter=svc.image_adapter,
+                tts_dispatcher=svc.tts_dispatcher,
+                settings=svc.settings_manager.settings,
+                story_id=story_id,
+                user_id=user_id,
+                session_id=new_session_id,
+                opening_raw=opening,
+                voice_mode=svc.settings_manager.settings.tts.voice_mode,
+                image_enabled=svc.settings_manager.settings.image.enabled,
+            )
+        )
 
     db_path = svc.settings_manager.resolve_db_path(story_id, user_id, new_session_id)
 

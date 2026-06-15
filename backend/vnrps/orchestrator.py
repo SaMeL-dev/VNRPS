@@ -28,6 +28,7 @@ from vnrps.llm.refusal import check_refusal
 from vnrps.memory.manager import MemoryManager
 from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
 from vnrps.story.loader import StoryLoader
+from vnrps.tts.dispatcher import TTSDispatcher, build_wav
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
     ErrorPayload,
@@ -42,7 +43,6 @@ from vnrps.schemas.sse import (
     RefusalDetectedPayload,
 )
 from vnrps.sse.emitter import SSEEmitter
-from vnrps.tts.dispatcher import TTSDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -502,12 +502,15 @@ class Orchestrator:
 
         # ── 7. Meta-tag 파싱 ──
         parsed = parse_meta_tags(full_response)
-        cleaned_text = parsed.cleaned_text
         cleaned_for_db = strip_all_meta_tags(full_response)
 
-        # text_chunk SSE 송출 (메타 태그 제거 후)
+        # text_chunk SSE 송출 (모든 메타 태그 제거 후).
+        # QA 5라운드 후속: 기존엔 parsed.cleaned_text를 사용해 [IMG] placeholder가
+        # 본문에 그대로 남아 사용자 시각엔 환각으로 노출됐다(SceneRenderer가 placeholder
+        # 위치 정보를 미사용하고 본문 상단 일괄 배치 정책을 따르기 때문).
+        # → 본문 송출도 strip_all_meta_tags 결과로 통일해 [IMG] 노출 차단.
         is_first_visible = True
-        text_chunks = self._split_text_for_streaming(cleaned_text)
+        text_chunks = self._split_text_for_streaming(cleaned_for_db)
         for text_piece in text_chunks:
             await emitter.emit_text_chunk(
                 TextChunkPayload(
@@ -532,8 +535,24 @@ class Orchestrator:
                 image_tasks.append(task)
 
         # ── 9. TTS 호출 ──
+        # QA 5-2: 서버 재시작 후 듣기 복구를 위해 합본 WAV를 디스크 영속화.
+        # 경로 패턴은 _generate_and_emit_image의 scene_cache_dir와 동일.
+        scene_cache_dir = (
+            Path(
+                self._settings.db.sqlite_path_template.format(
+                    story=story_id, user=user_id, session=session_id
+                )
+            ).parent
+            / "scene_cache"
+        )
         tts_task = asyncio.create_task(
-            self._synthesize_and_emit_audio(emitter, cleaned_for_db, voice_mode)
+            self._synthesize_and_emit_audio(
+                emitter,
+                cleaned_for_db,
+                voice_mode,
+                scene_cache_dir=scene_cache_dir,
+                turn_id=new_turn_id,
+            )
         )
 
         # ── 10. Suggestions SSE 송출 ──
@@ -640,10 +659,18 @@ class Orchestrator:
     def _build_messages(
         self, working_context: list[dict], user_input: str
     ) -> list[dict]:
-        """§8.2 Messages 배열 조립."""
+        """§8.2 Messages 배열 조립.
+
+        QA 5라운드 internal error 원인 해소: 0턴 오프닝은 `user_input=""`로 저장돼
+        Anthropic Messages API의 빈 content 거부·alternation 위반을 일으킨다.
+        빈 user_input은 짧은 placeholder로 대체해 API alternation 규칙을 만족시키되,
+        LLM 응답 톤은 다음 user_input(실제 입력)이 주도하도록 한다.
+        """
         messages: list[dict] = []
         for turn in working_context:
-            messages.append({"role": "user", "content": turn["user_input"]})
+            raw_user = (turn.get("user_input") or "").strip()
+            content = raw_user if raw_user else "(대화 시작)"
+            messages.append({"role": "user", "content": content})
             messages.append(
                 {"role": "assistant", "content": turn["assistant_response"]}
             )
@@ -708,7 +735,22 @@ class Orchestrator:
         emitter: SSEEmitter,
         text: str,
         voice_mode: str,
+        *,
+        scene_cache_dir: Path | None = None,
+        turn_id: int | None = None,
     ) -> None:
+        """TTS fragment를 SSE로 송출하고, 완료 후 합본 WAV를 디스크에 저장.
+
+        QA 5-2 대응: 서버/브라우저 재시작 후 듣기 버튼이 무동작이던 문제 해소.
+        클라이언트 AudioBuffer 캐시 miss 시 GET /scene/audio/{turn_id}로 폴백할 수
+        있도록 fragment의 PCM을 누적하여 단일 WAV 파일로 저장한다.
+
+        scene_cache_dir / turn_id 중 하나라도 None이면 저장 생략 (Regen 등
+        휘발성 경로 호환). 저장 실패는 SSE 흐름을 막지 않음.
+        """
+        pcm_chunks: list[bytes] = []
+        sample_rate = 32000
+        wav_header_size = 44
         try:
             async for fragment in self._tts.synthesize(text, voice_mode):
                 await emitter.emit_audio_fragment(
@@ -721,6 +763,20 @@ class Orchestrator:
                         duration_ms=fragment.duration_ms,
                     )
                 )
+                if scene_cache_dir is not None and turn_id is not None:
+                    try:
+                        wav_bytes = base64.b64decode(fragment.audio_b64)
+                        # 각 fragment는 build_wav로 감싸진 단일 WAV.
+                        # 합본을 위해 44바이트 RIFF 헤더 제거 후 PCM만 누적.
+                        pcm_chunks.append(wav_bytes[wav_header_size:])
+                        sample_rate = fragment.sample_rate
+                    except Exception as decode_exc:  # noqa: BLE001
+                        logger.warning(
+                            "audio fragment decode failed (turn=%s idx=%s): %s",
+                            turn_id,
+                            fragment.index,
+                            decode_exc,
+                        )
         except Exception as exc:
             await emitter.emit_error(
                 ErrorPayload(
@@ -731,6 +787,17 @@ class Orchestrator:
                     fallback_applied="text_only",
                 )
             )
+            return
+
+        # 합본 WAV 저장 (영속화 정책: voice_mode와 무관, 추출된 PCM이 있을 때만)
+        if pcm_chunks and scene_cache_dir is not None and turn_id is not None:
+            try:
+                scene_cache_dir.mkdir(parents=True, exist_ok=True)
+                combined_pcm = b"".join(pcm_chunks)
+                wav_data = build_wav(combined_pcm, sample_rate=sample_rate)
+                (scene_cache_dir / f"{turn_id}.wav").write_bytes(wav_data)
+            except Exception as save_exc:  # noqa: BLE001
+                logger.warning("scene audio save failed (turn=%s): %s", turn_id, save_exc)
 
     @staticmethod
     def _split_text_for_streaming(text: str) -> list[str]:
@@ -898,6 +965,91 @@ class Orchestrator:
         except Exception as exc:
             logger.error("_apply_state_delta 실패: %s", exc)
             # 실패해도 메인 응답 흐름은 중단 X (게이지 SSE만 누락)
+
+
+async def generate_opening_assets(
+    *,
+    image_adapter: ComfyUIAdapter,
+    tts_dispatcher: TTSDispatcher,
+    settings,
+    story_id: str,
+    user_id: str,
+    session_id: str,
+    opening_raw: str,
+    voice_mode: str = "full",
+    image_enabled: bool = True,
+) -> None:
+    """opening의 [CREATE_IMG] / 본문 TTS를 백그라운드로 생성·디스크 저장.
+
+    POST /sessions·GET /scene/state의 0턴 신규 INSERT 흐름에서 fire-and-forget으로
+    호출. orchestrator.process_turn 메인 흐름과 달리 SSE emitter가 없으므로
+    이미지·오디오를 직접 scene_cache/0.png, 0.wav에 저장한다.
+
+    GET /scene/turns가 디스크의 png/wav 존재 여부로 image_url/audio_url을 부여하므로
+    프론트는 별도 SSE 수신 없이 첫 화면 또는 새로고침 시 자연스럽게 자산을 본다.
+
+    실패는 logger.warning만 남기고 절대 raise 하지 않음 (응답 흐름 무관).
+    """
+    db_path = Path(
+        settings.db.sqlite_path_template.format(
+            story=story_id, user=user_id, session=session_id
+        )
+    )
+    scene_cache_dir = db_path.parent / "scene_cache"
+
+    try:
+        parsed = parse_meta_tags(opening_raw)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("opening parse 실패 (session=%s): %s", session_id, exc)
+        return
+
+    cleaned_for_tts = strip_all_meta_tags(opening_raw)
+
+    # ── 이미지 (첫 번째 [CREATE_IMG] 프롬프트만 사용. 다중일 경우 0.png 단일 저장) ──
+    async def _image_task() -> None:
+        if not image_enabled or not parsed.create_img_prompts:
+            return
+        prompt = parsed.create_img_prompts[0]
+        try:
+            result = await image_adapter.generate(prompt)
+            scene_cache_dir.mkdir(parents=True, exist_ok=True)
+            (scene_cache_dir / "0.png").write_bytes(base64.b64decode(result.image_b64))
+            logger.info("opening image saved: session=%s", session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("opening image gen 실패 (session=%s): %s", session_id, exc)
+
+    # ── TTS (cleaned_for_tts → 합본 WAV 0.wav) ──
+    async def _tts_task() -> None:
+        if not cleaned_for_tts.strip():
+            return
+        pcm_chunks: list[bytes] = []
+        sample_rate = 32000
+        try:
+            async for fragment in tts_dispatcher.synthesize(cleaned_for_tts, voice_mode):
+                try:
+                    wav_bytes = base64.b64decode(fragment.audio_b64)
+                    pcm_chunks.append(wav_bytes[44:])  # RIFF 헤더 skip
+                    sample_rate = fragment.sample_rate
+                except Exception as decode_exc:  # noqa: BLE001
+                    logger.warning(
+                        "opening tts fragment decode failed (session=%s): %s",
+                        session_id, decode_exc,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("opening tts synth 실패 (session=%s): %s", session_id, exc)
+            return
+
+        if not pcm_chunks:
+            return
+        try:
+            scene_cache_dir.mkdir(parents=True, exist_ok=True)
+            combined = b"".join(pcm_chunks)
+            (scene_cache_dir / "0.wav").write_bytes(build_wav(combined, sample_rate=sample_rate))
+            logger.info("opening audio saved: session=%s", session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("opening tts save 실패 (session=%s): %s", session_id, exc)
+
+    await asyncio.gather(_image_task(), _tts_task(), return_exceptions=True)
 
 
 def _stage_threshold_table(stages_def: Optional[dict]) -> list[dict]:

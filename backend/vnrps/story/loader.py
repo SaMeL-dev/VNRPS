@@ -16,11 +16,22 @@ import yaml
 logger = logging.getLogger(__name__)
 
 
+# 백엔드 cwd가 `backend/`이고 stories 콘텐츠가 프로젝트 루트 `stories/`에 있는
+# 분리 구조 정합화 (QA 5-1·5-3·5-5). 세션 DB(`stories/{story}/users/...`)는
+# settings.db.sqlite_path_template이 cwd-상대로 그대로 유지 — backend/stories/
+# 하위에 기존 사용자 세션이 영속화되어 있어 이동 시 회귀 발생.
+#
+# loader.py 경로: backend/vnrps/story/loader.py
+#   → parents[0]=story, [1]=vnrps, [2]=backend, [3]=프로젝트 루트
+_PROJECT_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_STORIES_ROOT = _PROJECT_ROOT / "stories"
+
+
 class StoryLoader:
     """stories/{story_id}/ 폴더에서 작품 데이터 로드."""
 
-    def __init__(self, stories_root: Path = Path("stories")) -> None:
-        self._root = stories_root
+    def __init__(self, stories_root: Optional[Path] = None) -> None:
+        self._root = stories_root if stories_root is not None else _DEFAULT_STORIES_ROOT
 
     @property
     def stories_root(self) -> Path:
