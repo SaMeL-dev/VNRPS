@@ -30,7 +30,9 @@ from vnrps.schemas.turn import (
     RegenState,
     SceneState,
     SessionMeta,
+    TurnHistoryItem,
     TurnRequest,
+    TurnsHistoryResponse,
 )
 from vnrps.sse.emitter import SSEEmitter
 
@@ -133,6 +135,67 @@ async def get_scene_state(
         )
 
     return state
+
+
+# ────────────────────────────────────────────
+# GET /scene/turns  (QA 4라운드 — 전체 턴 히스토리 복원)
+# ────────────────────────────────────────────
+
+@router.get("/turns")
+async def get_scene_turns(
+    ctx: RequestContext = Depends(parse_headers),
+) -> TurnsHistoryResponse:
+    """현재 활성 세션의 전체 턴을 turn_id 오름차순으로 반환.
+
+    세션 진입·분기 후 트랜스크립트 전체를 복원하는 용도. GET /scene/state는
+    마지막 턴만 주므로 프론트가 0턴부터 모두 그릴 수 없었던 문제(QA 4-2/4-3) 대응.
+    scene_cache에 {turn_id}.png가 실제 존재할 때만 image_url을 부여한다.
+    image_url은 <img> 태그가 헤더를 못 보내므로 세션 식별자를 쿼리로 동봉한다.
+    """
+    svc = get_services()
+    settings = svc.settings_manager.settings
+
+    factory = await svc.get_db_session_factory(ctx.story_id, ctx.user_id, ctx.session_id)
+
+    db_path = Path(
+        settings.db.sqlite_path_template.format(
+            story=ctx.story_id, user=ctx.user_id, session=ctx.session_id
+        )
+    )
+    scene_cache_dir = db_path.parent / "scene_cache"
+
+    async with factory() as db:
+        turns_repo = TurnsRepository(db)
+        rows = await turns_repo.get_all(ctx.session_id)
+
+    items: list[TurnHistoryItem] = []
+    for row in rows:
+        turn_id = row["turn_id"]
+        image_path = scene_cache_dir / f"{turn_id}.png"
+        image_url = (
+            f"/scene/image/{turn_id}"
+            f"?story_id={ctx.story_id}&user_id={ctx.user_id}&session_id={ctx.session_id}"
+            if image_path.is_file()
+            else None
+        )
+        items.append(
+            TurnHistoryItem(
+                turn_id=turn_id,
+                user_input=row["user_input"],
+                assistant_response=row["assistant_response"],
+                day=row["day"],
+                time_of_day=row["time_of_day"],
+                image_url=image_url,
+                edited_by_user=bool(row.get("edited_by_user")),
+            )
+        )
+
+    return TurnsHistoryResponse(
+        session_id=ctx.session_id,
+        story_id=ctx.story_id,
+        total=len(items),
+        turns=items,
+    )
 
 
 # ────────────────────────────────────────────
@@ -611,6 +674,9 @@ async def post_scene_branch(
 async def get_scene_image(
     turn_id: int,
     regen: int | None = None,
+    story_id: str | None = None,
+    user_id: str | None = None,
+    session_id: str | None = None,
     ctx: RequestContext = Depends(parse_headers),
 ):
     """씬 이미지 파일 응답 — API_SPEC §5.11.
@@ -621,13 +687,21 @@ async def get_scene_image(
 
     regen 쿼리가 있으면 `{turn_id}_regen_{regen}.png`로 조회.
     파일 없으면 404 (§5.11.3).
+
+    QA 4라운드: <img src="/scene/image/N">는 X-Session-Id 헤더를 못 보내 헤더 폴백
+    (session="default")으로 엉뚱한 폴더를 조회해 404가 났다. 쿼리 파라미터로 세션
+    식별자를 받아 **쿼리가 있으면 우선 적용**, 없으면 기존 헤더 ctx로 폴백한다.
     """
     svc = get_services()
     settings = svc.settings_manager.settings
 
+    resolved_story = story_id or ctx.story_id
+    resolved_user = user_id or ctx.user_id
+    resolved_session = session_id or ctx.session_id
+
     db_path = Path(
         settings.db.sqlite_path_template.format(
-            story=ctx.story_id, user=ctx.user_id, session=ctx.session_id
+            story=resolved_story, user=resolved_user, session=resolved_session
         )
     )
     scene_cache_dir = db_path.parent / "scene_cache"
