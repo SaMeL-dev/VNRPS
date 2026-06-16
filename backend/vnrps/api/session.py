@@ -19,6 +19,7 @@ SPEC.md S-17 ~ S-20 정합.
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import shutil
 import uuid
@@ -286,9 +287,19 @@ async def create_session(
     # increment_turn_count 대상이 아니므로 0 유지)이 이미 있으면 새로 만들지 않고
     # 가장 최근 것을 재사용한다. index의 turn_count는 게임플레이 중 갱신되지 않아
     # stale일 수 있으므로 각 세션 DB의 turn_count를 직접 확인한다.
+    #
+    # QA 7라운드 추가 보호 (무한 신규 세션 root cause 2 — 부서진 폴더 재사용 차단):
+    # DELETE 후 WinError 32 등으로 폴더가 잔존하면 read_all이 broken_folders로 등록.
+    # broken 폴더는 session.db 가 있더라도 sessions row가 없어 srepo.get()이 None을
+    # 반환 → if 분기에 안 잡혀 영향 없음이 정상이지만, Windows file-lock 잔여로 인해
+    # session.db 가 이전 인스턴스 데이터를 읽혀버리는 케이스가 있어 명시적 제외.
+    broken_ids = session_index.read_broken_folders(story_id, user_id)
     empty_metas: list[dict] = []
     for d in existing_dirs:
         sid = d.name
+        if sid in broken_ids:
+            logger.debug("빈 세션 재사용 후보에서 broken 폴더 제외: session=%s", sid)
+            continue
         try:
             fac = await svc.get_db_session_factory(story_id, user_id, sid)
             async with fac() as db:
@@ -698,10 +709,15 @@ async def delete_session(
     # DB row도 없고 폴더만 잔여라면 → row_found=False지만 폴더 삭제는 진행
     # 단, 둘 다 명시적으로 부재한 경우 (drive-by call)는 위에서 404로 차단됨
 
-    # 4) 캐시 정리 (engine, session factory, embedding service)
+    # 4) 캐시 정리 (engine, session factory, embedding service, init lock)
+    #    Windows file lock 해제 순서가 중요:
+    #     1) engine.dispose() → aiosqlite connection pool 해제 → session.db 잠금 풀림
+    #     2) embedding_svc.close() → chromadb client.close() → chroma.sqlite3 잠금 풀림
+    #    캐시 pop은 disposal 전에 수행 (다른 요청이 stale engine을 재획득하지 못하게).
     cache_key = f"{story_id}/{user_id}/{session_id}"
     engine = svc._db_engines.pop(cache_key, None)
     svc._session_factories.pop(cache_key, None)
+    svc._engine_init_locks.pop(cache_key, None)
     if engine is not None:
         try:
             await engine.dispose()
@@ -718,26 +734,10 @@ async def delete_session(
             )
 
     # 5) 세션 폴더 전체 삭제 (§5.21.4 #2)
+    #    Windows에서는 aiosqlite/chromadb close 직후에도 OS가 핸들을 풀기까지 짧은
+    #    딜레이가 있을 수 있어 재시도. 각 시도 사이 GC + sleep으로 핸들 회수 유도.
     if session_dir.exists():
-        try:
-            shutil.rmtree(session_dir)
-        except Exception as e:  # noqa: BLE001
-            logger.error("Failed to remove session folder %s: %s", session_dir, e)
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error": {
-                        "code": "SESSION_DELETE_FAILED",
-                        "stage": "filesystem",
-                        "message": "세션 폴더 삭제에 실패했습니다.",
-                        "details": {
-                            "session_id": session_id,
-                            "path": str(session_dir),
-                            "reason": str(e),
-                        },
-                    }
-                },
-            )
+        await _rmtree_with_retry(session_dir, session_id)
 
     # 6) parent/child 처리: 자식 세션의 parent_session_id는 그대로 유지 (분기 메타 보존)
     #    SPEC.md S-20 step 6 + 후제 L925 + 에러 케이스 L936 정합. 부모 추적 실패는 UI가 처리.
@@ -889,3 +889,69 @@ async def rebuild_sessions_index(
 # 내부 헬퍼
 # ────────────────────────────────────────────
 # (v0.2.11: _nullify_child_parent_refs 제거 — SPEC.md S-20 분기 메타 보존 정합)
+
+
+async def _rmtree_with_retry(
+    session_dir: Path,
+    session_id: str,
+    attempts: int = 5,
+    delay: float = 0.2,
+) -> None:
+    """Windows file lock 잔여 대응. ``shutil.rmtree`` 를 재시도하며 호출.
+
+    aiosqlite/chromadb close 직후 OS가 sqlite-wal·sqlite-shm·sqlite 본체 핸들을
+    풀기까지 수 ms ~ 수백 ms 딜레이가 있을 수 있다. 각 시도 사이 ``gc.collect()`` 로
+    Python GC 보조 + ``asyncio.sleep`` 으로 OS 회수 시간을 준다.
+
+    모든 시도가 실패하면 HTTPException 500 SESSION_DELETE_FAILED.
+    """
+    last_exc: Optional[BaseException] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            shutil.rmtree(session_dir)
+            if attempt > 1:
+                logger.info(
+                    "Session folder removed after retry (session=%s attempt=%d)",
+                    session_id,
+                    attempt,
+                )
+            return
+        except FileNotFoundError:
+            # 이미 다른 경로로 삭제 완료 — 성공으로 간주
+            return
+        except Exception as e:  # noqa: BLE001
+            last_exc = e
+            logger.warning(
+                "rmtree attempt %d/%d failed (session=%s): %s",
+                attempt,
+                attempts,
+                session_id,
+                e,
+            )
+            if attempt == attempts:
+                break
+            gc.collect()
+            await asyncio.sleep(delay * attempt)  # 점진 backoff
+
+    logger.error(
+        "Failed to remove session folder after %d attempts %s: %s",
+        attempts,
+        session_dir,
+        last_exc,
+    )
+    raise HTTPException(
+        status_code=500,
+        detail={
+            "error": {
+                "code": "SESSION_DELETE_FAILED",
+                "stage": "filesystem",
+                "message": "세션 폴더 삭제에 실패했습니다.",
+                "details": {
+                    "session_id": session_id,
+                    "path": str(session_dir),
+                    "reason": str(last_exc) if last_exc else "unknown",
+                    "attempts": attempts,
+                },
+            }
+        },
+    )

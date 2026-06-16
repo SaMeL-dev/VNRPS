@@ -262,17 +262,45 @@ def remove_session(
     session_id: str,
     stories_root: Path = Path("stories"),
 ) -> None:
-    """sessions[] 안에서 session_id 매칭 row 제거. 부재 시 no-op."""
+    """sessions[] 안에서 session_id 매칭 row 제거. 부재 시 no-op.
+
+    ``broken_folders`` 에 같은 session_id가 등록되어 있다면 함께 제거한다.
+    DELETE 후 다음 read_all에서 다시 broken으로 검출되어 잔존하는 케이스를 막기 위함.
+    """
     data = load(story_id, user_id, stories_root)
     if data is None:
         return
     sessions = data.get("sessions") or []
     new_sessions = [row for row in sessions if row.get("session_id") != session_id]
-    if len(new_sessions) == len(sessions):
-        # 일치 항목 없음 → 갱신 불필요
+    broken = data.get("broken_folders") or []
+    new_broken = [sid for sid in broken if sid != session_id]
+    sessions_changed = len(new_sessions) != len(sessions)
+    broken_changed = len(new_broken) != len(broken)
+    if not (sessions_changed or broken_changed):
         return
     data["sessions"] = new_sessions
+    if broken_changed:
+        data["broken_folders"] = new_broken
     save(story_id, user_id, data, stories_root)
+
+
+def read_broken_folders(
+    story_id: str,
+    user_id: str,
+    stories_root: Path = Path("stories"),
+) -> set[str]:
+    """`sessions_index.json` 의 broken_folders 캐시를 set으로 반환.
+
+    인덱스 부재·키 부재 시 빈 set. POST /sessions의 "빈 세션 재사용" 분기에서
+    sessions row가 없는 부서진 폴더를 후보에서 제외하는 용도.
+    """
+    data = load(story_id, user_id, stories_root)
+    if data is None:
+        return set()
+    raw = data.get("broken_folders") or []
+    if not isinstance(raw, list):
+        return set()
+    return {str(sid) for sid in raw if sid}
 
 
 # ──────────────────────────────────────────────
