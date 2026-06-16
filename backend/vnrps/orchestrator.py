@@ -28,7 +28,11 @@ from vnrps.llm.refusal import check_refusal
 from vnrps.memory.manager import MemoryManager
 from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
 from vnrps.story.loader import StoryLoader
-from vnrps.tts.dispatcher import TTSDispatcher, build_wav
+from vnrps.tts.dispatcher import (
+    TTSDispatcher,
+    build_wav,
+    detect_first_sentence_boundary,
+)
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
     ErrorPayload,
@@ -452,14 +456,28 @@ class Orchestrator:
         messages = self._build_messages(working_context, user_input)
 
         # ── 6. LLM 스트리밍 호출 + text_chunk 수집 ──
+        # 갈래 A (v0.2.16): LLM streaming 중 첫 문장 boundary 검출 시 즉시 partial TTS
+        # task spawn. stream 종료 후 final TTS는 "본문 - first_sentence"만 합성.
+        # partial→final 직렬 호출(final은 partial 완료 후 시작)로 GPT-SoVITS CPU 동시
+        # 요청 안전성 risk 회피 + audio_fragment index 단조 증가 보장.
+        # 메타 태그 파싱 시점은 §7.1 line 2101 그대로 stream 종료 후 유지.
         full_response = ""
         chunk_index = 0
         refusal_retry_count = 0
         max_retries = self._settings.llm.retry_on_refusal
+        partial_tts_task: Optional[asyncio.Task] = None
+        partial_consumed_length = 0  # raw buffer에서 partial이 차지한 길이
+        partial_pcm_chunks: list[bytes] = []  # partial이 누적한 PCM (합본 WAV 저장용)
+        partial_sample_rate = 32000
 
         while True:
             full_response = ""
             chunk_index = 0
+            # retry 진입 시 partial 흔적 reset (이전 시도의 partial은 폐기)
+            partial_tts_task = None
+            partial_consumed_length = 0
+            partial_pcm_chunks = []
+            boundary_detected = False
 
             async for chunk_text in self._llm.stream_response(
                 system_prompt=system_blocks,
@@ -486,6 +504,9 @@ class Orchestrator:
                             )
                         )
                         if user_action:
+                            # 거부 max retry 시점에 partial이 떠있으면 cancel — 거부 응답 음성 누출 방지
+                            if partial_tts_task is not None and not partial_tts_task.done():
+                                partial_tts_task.cancel()
                             await emitter.emit_turn_paused(
                                 TurnPausedPayload(
                                     turn_id=new_turn_id,
@@ -495,8 +516,31 @@ class Orchestrator:
                                 )
                             )
                             return
+                        # retry 진입 직전에 partial cancel — 거부된 응답의 음성이 emit되지 않도록
+                        if partial_tts_task is not None and not partial_tts_task.done():
+                            partial_tts_task.cancel()
                         refusal_retry_count += 1
                         break  # retry: 내부 while 재진입
+
+                # 갈래 A: 첫 문장 boundary 검출 + partial TTS spawn (한 턴 1회)
+                if (
+                    not boundary_detected
+                    and refusal_retry_count == 0  # retry 중에는 partial 미발화
+                    and voice_mode != "off"
+                ):
+                    detection = detect_first_sentence_boundary(full_response)
+                    if detection is not None:
+                        partial_text, consumed = detection
+                        partial_consumed_length = consumed
+                        boundary_detected = True
+                        partial_tts_task = asyncio.create_task(
+                            self._synthesize_partial_audio(
+                                emitter=emitter,
+                                text=partial_text,
+                                voice_mode=voice_mode,
+                                pcm_accumulator=partial_pcm_chunks,
+                            )
+                        )
             else:
                 break  # for-else: 정상 완료 → while 탈출
 
@@ -534,9 +578,11 @@ class Orchestrator:
                 ))
                 image_tasks.append(task)
 
-        # ── 9. TTS 호출 ──
+        # ── 9. TTS 호출 (갈래 A — partial→final 직렬) ──
         # QA 5-2: 서버 재시작 후 듣기 복구를 위해 합본 WAV를 디스크 영속화.
         # 경로 패턴은 _generate_and_emit_image의 scene_cache_dir와 동일.
+        # partial이 spawn된 경우: 본문은 raw buffer의 partial_consumed_length 기준으로
+        # 분할. partial 완료 대기 후 final은 "본문 - partial 영역"만 합성.
         scene_cache_dir = (
             Path(
                 self._settings.db.sqlite_path_template.format(
@@ -545,13 +591,22 @@ class Orchestrator:
             ).parent
             / "scene_cache"
         )
+
+        if partial_tts_task is not None and partial_consumed_length > 0:
+            raw_suffix = full_response[partial_consumed_length:]
+            final_text = strip_all_meta_tags(raw_suffix)
+        else:
+            final_text = cleaned_for_db
+
         tts_task = asyncio.create_task(
-            self._synthesize_and_emit_audio(
-                emitter,
-                cleaned_for_db,
-                voice_mode,
+            self._finalize_tts_after_partial(
+                emitter=emitter,
+                partial_task=partial_tts_task,
+                final_text=final_text,
+                voice_mode=voice_mode,
                 scene_cache_dir=scene_cache_dir,
                 turn_id=new_turn_id,
+                partial_pcm_chunks=partial_pcm_chunks,
             )
         )
 
@@ -730,29 +785,90 @@ class Orchestrator:
                 )
             )
 
-    async def _synthesize_and_emit_audio(
+    async def _synthesize_partial_audio(
         self,
         emitter: SSEEmitter,
         text: str,
         voice_mode: str,
-        *,
-        scene_cache_dir: Path | None = None,
-        turn_id: int | None = None,
-    ) -> None:
-        """TTS fragment를 SSE로 송출하고, 완료 후 합본 WAV를 디스크에 저장.
+        pcm_accumulator: list[bytes],
+    ) -> int:
+        """갈래 A partial TTS — LLM stream 중 첫 문장 합성·SSE 송출.
 
-        QA 5-2 대응: 서버/브라우저 재시작 후 듣기 버튼이 무동작이던 문제 해소.
-        클라이언트 AudioBuffer 캐시 miss 시 GET /scene/audio/{turn_id}로 폴백할 수
-        있도록 fragment의 PCM을 누적하여 단일 WAV 파일로 저장한다.
+        Returns:
+            yield된 fragment 개수. final TTS에 index_offset으로 전달.
 
-        scene_cache_dir / turn_id 중 하나라도 None이면 저장 생략 (Regen 등
-        휘발성 경로 호환). 저장 실패는 SSE 흐름을 막지 않음.
+        partial은 디스크 저장하지 않고 PCM만 pcm_accumulator에 누적
+        (final 완료 후 합본 저장은 _finalize_tts_after_partial이 담당).
         """
-        pcm_chunks: list[bytes] = []
-        sample_rate = 32000
         wav_header_size = 44
+        fragment_count = 0
         try:
             async for fragment in self._tts.synthesize(text, voice_mode):
+                await emitter.emit_audio_fragment(
+                    AudioFragmentPayload(
+                        audio_b64=fragment.audio_b64,
+                        index=fragment.index,
+                        sentence=fragment.sentence,
+                        format=fragment.format,
+                        sample_rate=fragment.sample_rate,
+                        duration_ms=fragment.duration_ms,
+                    )
+                )
+                try:
+                    wav_bytes = base64.b64decode(fragment.audio_b64)
+                    pcm_accumulator.append(wav_bytes[wav_header_size:])
+                except Exception as decode_exc:  # noqa: BLE001
+                    logger.warning("partial audio decode failed: %s", decode_exc)
+                fragment_count += 1
+        except Exception as exc:
+            # partial 실패는 SSE error만 송출. final이 전체 본문 백업으로 동작 가능.
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="tts_call",
+                    code="TTS_ENDPOINT_DOWN",
+                    message=f"partial: {exc}",
+                    fatal=False,
+                    fallback_applied="text_only",
+                )
+            )
+        return fragment_count
+
+    async def _finalize_tts_after_partial(
+        self,
+        *,
+        emitter: SSEEmitter,
+        partial_task: Optional[asyncio.Task],
+        final_text: str,
+        voice_mode: str,
+        scene_cache_dir: Path | None,
+        turn_id: int | None,
+        partial_pcm_chunks: list[bytes],
+    ) -> None:
+        """갈래 A final TTS — partial 완료 대기 후 나머지 본문 합성·SSE 송출.
+
+        partial→final 직렬 호출. partial이 yield한 fragment 개수만큼 index_offset을
+        부여하여 audio_fragment index 단조 증가 보장.
+
+        완료 후 partial + final PCM을 합쳐 단일 WAV로 디스크 영속화 (QA 5-2 정합).
+        partial이 없으면 final 텍스트 단독 합성.
+        """
+        wav_header_size = 44
+        partial_fragment_count = 0
+        sample_rate = 32000
+
+        # partial 완료 대기
+        if partial_task is not None:
+            try:
+                partial_fragment_count = await partial_task
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("partial tts task failed: %s", exc)
+                partial_fragment_count = 0
+
+        final_pcm_chunks: list[bytes] = []
+        try:
+            async for fragment in self._tts.synthesize(
+                final_text, voice_mode, index_offset=partial_fragment_count
+            ):
                 await emitter.emit_audio_fragment(
                     AudioFragmentPayload(
                         audio_b64=fragment.audio_b64,
@@ -766,16 +882,12 @@ class Orchestrator:
                 if scene_cache_dir is not None and turn_id is not None:
                     try:
                         wav_bytes = base64.b64decode(fragment.audio_b64)
-                        # 각 fragment는 build_wav로 감싸진 단일 WAV.
-                        # 합본을 위해 44바이트 RIFF 헤더 제거 후 PCM만 누적.
-                        pcm_chunks.append(wav_bytes[wav_header_size:])
+                        final_pcm_chunks.append(wav_bytes[wav_header_size:])
                         sample_rate = fragment.sample_rate
                     except Exception as decode_exc:  # noqa: BLE001
                         logger.warning(
-                            "audio fragment decode failed (turn=%s idx=%s): %s",
-                            turn_id,
-                            fragment.index,
-                            decode_exc,
+                            "final audio decode failed (turn=%s idx=%s): %s",
+                            turn_id, fragment.index, decode_exc,
                         )
         except Exception as exc:
             await emitter.emit_error(
@@ -787,17 +899,42 @@ class Orchestrator:
                     fallback_applied="text_only",
                 )
             )
+            # final 실패라도 partial PCM은 합본 저장 시도
+            self._save_combined_wav(
+                partial_pcm_chunks, [], scene_cache_dir, turn_id, sample_rate
+            )
             return
 
-        # 합본 WAV 저장 (영속화 정책: voice_mode와 무관, 추출된 PCM이 있을 때만)
-        if pcm_chunks and scene_cache_dir is not None and turn_id is not None:
-            try:
-                scene_cache_dir.mkdir(parents=True, exist_ok=True)
-                combined_pcm = b"".join(pcm_chunks)
-                wav_data = build_wav(combined_pcm, sample_rate=sample_rate)
-                (scene_cache_dir / f"{turn_id}.wav").write_bytes(wav_data)
-            except Exception as save_exc:  # noqa: BLE001
-                logger.warning("scene audio save failed (turn=%s): %s", turn_id, save_exc)
+        # 합본 WAV 저장 (partial + final PCM 순서대로 결합)
+        self._save_combined_wav(
+            partial_pcm_chunks, final_pcm_chunks, scene_cache_dir, turn_id, sample_rate
+        )
+
+    @staticmethod
+    def _save_combined_wav(
+        partial_pcm: list[bytes],
+        final_pcm: list[bytes],
+        scene_cache_dir: Path | None,
+        turn_id: int | None,
+        sample_rate: int,
+    ) -> None:
+        """partial + final PCM을 단일 WAV로 합쳐 디스크에 저장.
+
+        scene_cache_dir / turn_id 중 하나라도 None이면 저장 생략. 저장 실패는
+        SSE 흐름을 막지 않음 (logger.warning만).
+        """
+        if scene_cache_dir is None or turn_id is None:
+            return
+        all_pcm = partial_pcm + final_pcm
+        if not all_pcm:
+            return
+        try:
+            scene_cache_dir.mkdir(parents=True, exist_ok=True)
+            combined_pcm = b"".join(all_pcm)
+            wav_data = build_wav(combined_pcm, sample_rate=sample_rate)
+            (scene_cache_dir / f"{turn_id}.wav").write_bytes(wav_data)
+        except Exception as save_exc:  # noqa: BLE001
+            logger.warning("scene audio save failed (turn=%s): %s", turn_id, save_exc)
 
     @staticmethod
     def _split_text_for_streaming(text: str) -> list[str]:

@@ -38,7 +38,7 @@ from vnrps.schemas.sse import (
 )
 from vnrps.sse.emitter import SSEEmitter
 from vnrps.story.loader import StoryLoader
-from vnrps.tts.dispatcher import TTSDispatcher
+from vnrps.tts.dispatcher import TTSDispatcher, detect_first_sentence_boundary
 
 
 class RegenManager:
@@ -204,14 +204,21 @@ class RegenManager:
         system_blocks: list[dict] = cached_prefix + dynamic_blocks
 
         # ── 6. LLM 재호출 + text_chunk 수집 ──
+        # 갈래 A (v0.2.16): Orchestrator와 동일 패턴 적용. partial→final 직렬 호출.
+        # Regen은 휘발성 정책(§5.13.3)이므로 합본 WAV 디스크 저장은 생략.
         full_response = ""
         chunk_index = 0
         refusal_retry_count = 0
         max_retries = self._settings.llm.retry_on_refusal
+        partial_tts_task: asyncio.Task | None = None
+        partial_consumed_length = 0
 
         while True:
             full_response = ""
             chunk_index = 0
+            partial_tts_task = None
+            partial_consumed_length = 0
+            boundary_detected = False
 
             async for chunk_text in self._llm.stream_response(
                 system_prompt=system_blocks,
@@ -242,6 +249,8 @@ class RegenManager:
                             )
                         )
                         if user_action:
+                            if partial_tts_task is not None and not partial_tts_task.done():
+                                partial_tts_task.cancel()
                             await emitter.emit_turn_paused(
                                 TurnPausedPayload(
                                     turn_id=current_turn_id,
@@ -251,8 +260,30 @@ class RegenManager:
                                 )
                             )
                             return
+                        if partial_tts_task is not None and not partial_tts_task.done():
+                            partial_tts_task.cancel()
                         refusal_retry_count += 1
                         break
+
+                # 갈래 A: 첫 문장 boundary → partial TTS spawn (한 턴 1회, retry 중에는 미발화)
+                if (
+                    not boundary_detected
+                    and refusal_retry_count == 0
+                    and voice_mode != "off"
+                ):
+                    detection = detect_first_sentence_boundary(full_response)
+                    if detection is not None:
+                        partial_text, consumed = detection
+                        partial_consumed_length = consumed
+                        boundary_detected = True
+                        partial_tts_task = asyncio.create_task(
+                            self._synthesize_partial_audio(
+                                emitter=emitter,
+                                text=partial_text,
+                                voice_mode=voice_mode,
+                                candidate_id=next_candidate_id,
+                            )
+                        )
             else:
                 break
 
@@ -292,11 +323,21 @@ class RegenManager:
                 )
                 image_tasks.append(task)
 
-        # ── 9. TTS (audio_fragment에 candidate_id 포함) ──
+        # ── 9. TTS (audio_fragment에 candidate_id 포함, 갈래 A partial→final 직렬) ──
         # §5.13.3: preserve_audio=false 정책 — Regen TTS 발화는 설정 그대로
+        if partial_tts_task is not None and partial_consumed_length > 0:
+            raw_suffix = full_response[partial_consumed_length:]
+            final_text = strip_all_meta_tags(raw_suffix)
+        else:
+            final_text = cleaned_for_db
+
         tts_task = asyncio.create_task(
-            self._synthesize_and_emit_audio(
-                emitter, cleaned_for_db, voice_mode, next_candidate_id
+            self._finalize_tts_after_partial(
+                emitter=emitter,
+                partial_task=partial_tts_task,
+                final_text=final_text,
+                voice_mode=voice_mode,
+                candidate_id=next_candidate_id,
             )
         )
 
@@ -408,15 +449,68 @@ class RegenManager:
                 )
             )
 
-    async def _synthesize_and_emit_audio(
+    async def _synthesize_partial_audio(
         self,
         emitter: SSEEmitter,
         text: str,
         voice_mode: str,
         candidate_id: int,
-    ) -> None:
+    ) -> int:
+        """갈래 A partial TTS (Regen). yield된 fragment 개수를 반환해 final이 index offset으로 사용."""
+        fragment_count = 0
         try:
             async for fragment in self._tts.synthesize(text, voice_mode):
+                await emitter.emit_audio_fragment(
+                    AudioFragmentPayload(
+                        audio_b64=fragment.audio_b64,
+                        index=fragment.index,
+                        sentence=fragment.sentence,
+                        format=fragment.format,
+                        sample_rate=fragment.sample_rate,
+                        duration_ms=fragment.duration_ms,
+                        candidate_id=candidate_id,
+                    )
+                )
+                fragment_count += 1
+        except Exception as exc:
+            await emitter.emit_error(
+                ErrorPayload(
+                    stage="tts_call",
+                    code="TTS_ENDPOINT_DOWN",
+                    message=f"partial: {exc}",
+                    fatal=False,
+                    fallback_applied="text_only",
+                )
+            )
+        return fragment_count
+
+    async def _finalize_tts_after_partial(
+        self,
+        *,
+        emitter: SSEEmitter,
+        partial_task: asyncio.Task | None,
+        final_text: str,
+        voice_mode: str,
+        candidate_id: int,
+    ) -> None:
+        """갈래 A final TTS (Regen). partial 완료 대기 후 나머지 본문 합성·SSE 송출.
+
+        Regen은 휘발성 정책(§5.13.3 preserve_audio=false)이라 디스크 저장 없음.
+        partial fragment 개수만큼 index_offset을 부여해 단조 증가 보장.
+        """
+        partial_fragment_count = 0
+        if partial_task is not None:
+            try:
+                partial_fragment_count = await partial_task
+            except Exception as exc:  # noqa: BLE001
+                # Regen은 별도 로거 인스턴스 미사용. 실패 시 0으로 폴백 후 final 진행.
+                partial_fragment_count = 0
+                _ = exc
+
+        try:
+            async for fragment in self._tts.synthesize(
+                final_text, voice_mode, index_offset=partial_fragment_count
+            ):
                 await emitter.emit_audio_fragment(
                     AudioFragmentPayload(
                         audio_b64=fragment.audio_b64,
