@@ -32,6 +32,7 @@ from vnrps.tts.dispatcher import (
     TTSDispatcher,
     build_wav,
     detect_first_sentence_boundary,
+    prepare_tts_text,
 )
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
@@ -546,36 +547,52 @@ class Orchestrator:
                     detection = detect_first_sentence_boundary(full_response)
                     if detection is not None:
                         partial_text, consumed = detection
-                        partial_consumed_length = consumed
-                        boundary_detected = True
-                        logger.info(
-                            "partial TTS spawn (turn=%d retry=%d): partial_text len=%d consumed=%d",
-                            new_turn_id, refusal_retry_count, len(partial_text), consumed,
-                        )
-                        partial_tts_task = asyncio.create_task(
-                            self._synthesize_partial_audio(
-                                emitter=emitter,
-                                text=partial_text,
-                                voice_mode=voice_mode,
-                                pcm_accumulator=partial_pcm_chunks,
+                        # 옵션 3 fragments=0 fallback fix: partial spawn 직전 voice_mode 호환성
+                        # 사전 검증. dialogue_only 모드에서 partial_text가 narration(*...*) 전부면
+                        # prepare_tts_text가 빈 문자열로 strip → GPT-SoVITS 호출 안 일어남 →
+                        # fragments=0 즉시 종료. 이 경우 partial 자체를 건너뛰고 final이 처음부터
+                        # 전체 본문을 합성하도록 폴백.
+                        prepared_check = prepare_tts_text(partial_text, voice_mode)
+                        if not prepared_check.strip():
+                            logger.info(
+                                "partial skipped: voice_mode=%s strips partial_text len=%d to empty",
+                                voice_mode, len(partial_text),
                             )
-                        )
-                        # 옵션 3: partial_text를 즉시 text_chunk로 emit (typewriter 동기 시작)
-                        # detect_first_sentence_boundary는 partial_text를 이미 .strip()하므로
-                        # 그대로 라인 분할 후 송출. is_first_visible은 첫 chunk에만 true.
-                        partial_text_emitted = partial_text
-                        partial_chunks = self._split_text_for_streaming(partial_text)
-                        is_first = True
-                        for piece in partial_chunks:
-                            await emitter.emit_text_chunk(
-                                TextChunkPayload(
-                                    text=piece,
-                                    index=chunk_index,
-                                    is_first_visible=is_first,
+                            # 같은 boundary 재검출 회피. partial_consumed_length=0,
+                            # partial_text_emitted="" 유지 → 후속 stream-end 분기에서
+                            # 전체 cleaned_for_db emit 폴백 진입.
+                            boundary_detected = True
+                        else:
+                            partial_consumed_length = consumed
+                            boundary_detected = True
+                            logger.info(
+                                "partial TTS spawn (turn=%d retry=%d): partial_text len=%d consumed=%d",
+                                new_turn_id, refusal_retry_count, len(partial_text), consumed,
+                            )
+                            partial_tts_task = asyncio.create_task(
+                                self._synthesize_partial_audio(
+                                    emitter=emitter,
+                                    text=partial_text,
+                                    voice_mode=voice_mode,
+                                    pcm_accumulator=partial_pcm_chunks,
                                 )
                             )
-                            is_first = False
-                            chunk_index += 1
+                            # 옵션 3: partial_text를 즉시 text_chunk로 emit (typewriter 동기 시작)
+                            # detect_first_sentence_boundary는 partial_text를 이미 .strip()하므로
+                            # 그대로 라인 분할 후 송출. is_first_visible은 첫 chunk에만 true.
+                            partial_text_emitted = partial_text
+                            partial_chunks = self._split_text_for_streaming(partial_text)
+                            is_first = True
+                            for piece in partial_chunks:
+                                await emitter.emit_text_chunk(
+                                    TextChunkPayload(
+                                        text=piece,
+                                        index=chunk_index,
+                                        is_first_visible=is_first,
+                                    )
+                                )
+                                is_first = False
+                                chunk_index += 1
             else:
                 break  # for-else: 정상 완료 → while 탈출
 
