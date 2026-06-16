@@ -1300,7 +1300,7 @@ X-User-Id: local
    - `PATCH /sessions/{id}` (§5.20): 갱신된 메타 미러
    - `DELETE /sessions/{id}` (§5.21): entry 제거
    - `POST /scene/branch` (§5.7): `branch_completed` SSE 송출 **직전**에 신규 자식 세션 upsert
-4. **인덱스 스키마** (`sessions_index.json` v1):
+4. **인덱스 스키마** (`sessions_index.json` v1, PR #20 52d21f0에서 `broken_folders` 옵션 키 비파괴 확장):
    ```json
    {
      "schema_version": 1,
@@ -1317,12 +1317,15 @@ X-User-Id: local
          "parent_session_id": null | "<uuid>",
          "branched_from_turn_id": null | int
        }
-     ]
+     ],
+     "broken_folders": ["<folder_name>", ...]   // (옵션) PR #20 52d21f0: 디스크에 폴더는 있으나 인덱스에 못 끌어오는 폴더 (예: session.db 손상, sessions row 비어있음)
    }
    ```
 5. **`current_time_of_day` 미저장**: 인덱스는 `current_day`만 보유. GET /sessions 응답의 `current_time_of_day`는 기본값 "오후" 반환. Play 진입 시 `SceneStateResponse`(§5.4)가 정확값 송출.
 6. **동기화 실패 정책**: 인덱스 쓰기 실패는 best-effort 처리 (로깅 + 메인 API 응답은 성공). `POST /sessions/rebuild_index` (§5.24)로 회복.
 7. **atomic write**: 인덱스 파일 갱신은 tmp 파일 후 `os.replace`로 atomic 보장. 부분 쓰기 위험 차단.
+8. **disk/index drift 자가 치유** (PR #20 52d21f0 신규): `read_all()` 진입 시 디스크 폴더 스캔(`session.db` 보유 폴더)과 인덱스 `sessions[]` 집합 비교. drift 감지 시 자동 rebuild 트리거 + broken 폴더는 `broken_folders[]`에 적재해 hot path 재진입 차단(캐시 hit). `broken_folders` 항목은 사용자 수동 정리 권장(자동 삭제 X). `POST /sessions` 빈 세션 재사용 후보에서 broken_folders 명시 제외 (PR #20 996d6c4).
+9. **DELETE 시 broken_folders 정리** (PR #20 996d6c4 신규): `remove_session()`이 `sessions[]` 제거와 동시에 `broken_folders[]` 동기 정리. DELETE 후 stale broken 등록 방지.
 
 ---
 
@@ -1438,8 +1441,27 @@ X-User-Id: local
 1. 활성 세션이 삭제 대상이면 사용자에게 다른 세션으로 전환 안내 (`409 ACTIVE_SESSION_DELETE` 후 클라이언트가 세션 전환 후 재시도)
 2. 세션 폴더 전체 삭제 (`session.db`, `chroma_db/`, `scene_cache/`)
 3. `sessions` 테이블에서 row DELETE (현재는 sessions 테이블이 세션별 DB에 있어서 폴더 삭제로 자동 정리)
+4. **세션 폴더 삭제 retry** (PR #20 996d6c4 신규): Windows에서 chromadb의 `chroma.sqlite3-wal/shm` 핸들 해제 race로 `shutil.rmtree`가 `WinError 32`로 실패할 수 있음. `_rmtree_with_retry` 5회 backoff (`gc.collect` + `asyncio.sleep` 100~500ms) 적용 후 최종 실패 시 `SESSION_DELETE_FAILED` 응답.
+5. **embedding service close 순서 정합** (PR #20 996d6c4 신규): `engine.dispose()` 직후 `EmbeddingService.close()` 호출. `close()` 내부에서 chromadb 1.5.9 `client.close()` 명시 호출로 PersistentClient의 SQLite 파일 잠금 해제 보장. close 누락 시 위 retry 분기로 fallback.
+6. **sessions_index broken_folders 동기 정리** (PR #20 996d6c4 신규): `session/index.py:remove_session()`이 `sessions[]` 제거와 동시에 `broken_folders[]` 동기 정리 (§5.18.4 [9]).
 
 **parent/child 처리**: 분기로 파생된 자식 세션은 부모 삭제와 무관하게 독립 유지. 자식 세션의 `parent_session_id`는 그대로 유지 (분기 메타 보존, dangling 허용). 부모 추적 실패는 UI가 "분기 출신: 삭제됨" 배지 또는 disabled 상태로 처리. (v0.2.11 정정: 구 NULL 갱신 정책 → SPEC.md S-20 정합으로 KEEP 정책 채택. 본 도메인은 서사 분기 메타 보존을 데이터 무결성보다 우선.)
+
+**`SESSION_DELETE_FAILED` 에러 응답** (PR #20 996d6c4 신규 — SPEC.md S-20 정합):
+```json
+{
+  "error_code": "SESSION_DELETE_FAILED",
+  "message": "<retry 최종 실패 사유>",
+  "details": {
+    "attempts": [
+      {"attempt": 1, "delay_ms": 100, "error": "WinError 32: ..."},
+      {"attempt": 2, "delay_ms": 200, "error": "WinError 32: ..."}
+    ]
+  }
+}
+```
+
+`details.attempts`는 freeform 객체 배열. 클라이언트는 표시 목적으로만 사용 (구조화 파싱 X).
 
 #### 5.21.5 default 세션 삭제
 
@@ -2241,6 +2263,45 @@ def prepare_tts_text(raw_text: str, voice_mode: str) -> str:
 **에러 처리**:
 - 연결 실패 → `error` 이벤트(`stage: tts_call`, `fatal: false`, `fallback_applied: "text_only"`) 후 텍스트만 진행
 - 5초 타임아웃 → 동일
+
+**Partial TTS 갈래 A (PR #20 9670837·ff314d0·88a540f 신규)**
+
+ARCHITECTURE §3.5 정합. TC-S02-02 VC-02 첫 음성 fragment 5초 룰을 위해 단일 `synthesize` 호출 흐름을 partial/final 2단으로 확장. dispatcher가 다음 함수 2개 export:
+
+```python
+def detect_first_sentence_boundary(full_response: str) -> tuple[str, int] | None:
+    """LLM streaming chunk 누적 buffer에서 첫 문장 boundary 검출.
+    종결부호(. ? ! ♥) + 최소 10자 / 최대 300자 가드.
+    [CREATE_IMG] 첫 줄 skip + [IMG] placeholder strip 후 본문 첫 문장만 반환.
+    반환: (partial_text, consumed_length) 또는 None (boundary 미검출).
+    """
+    ...
+
+async def synthesize(
+    text: str,
+    voice_mode: str,
+    *,
+    index_offset: int = 0,
+) -> AsyncIterator[AudioFragment]:
+    """index_offset: partial TTS가 emit한 fragment_count를 final이 받아
+    audio_fragment.index 단조 증가 보장 (프론트 AudioBuffer 순서 안전).
+    """
+    ...
+```
+
+**orchestrator 흐름** (regen/manager도 동일 패턴):
+1. LLM stream loop 안에서 chunk 누적 후 `detect_first_sentence_boundary` 호출
+2. boundary 감지 시 partial spawn (`asyncio.create_task`) + `partial_text`를 즉시 `text_chunk` SSE로 emit (typewriter 동기 시작)
+3. stream 종료 후 raw_suffix = `full_response[consumed_length:]` → 메타 태그 strip → final 합성(`index_offset = partial_fragment_count`)
+4. refusal_retry 진입 시 `partial_tts_task.cancel()` (거부 음성 누출 차단). `refusal_retry_count==0` 조건 제거(ff314d0 H1 fix)로 retry 1회차에도 partial 재spawn 가능
+5. partial spawn 직전 `prepare_tts_text(partial_text, voice_mode).strip() == ""` 검증 → 빈 결과면 partial skip + final 단독 합성 (88a540f voice_mode fallback)
+
+**SSE 페이로드 영향 없음**: `text_chunk` / `audio_fragment` 필드 의미 불변 (Forbidden 9 미저촉). chunk_index / fragment.index 단조 증가만 보장.
+
+**휘발성 정책**: regen/manager 경로는 §5.13.3 `preserve_audio=false`라 합본 WAV 디스크 저장 X. orchestrator 경로만 final 종료 후 합본 WAV 영속화.
+
+**진단 로그 5종** (orchestrator + regen/manager 공통):
+- `partial spawn` / `partial cancel(refusal | max retry)` / `partial completed (fragments=N duration=Ts)` / `partial skipped (voice_mode strips)` / `final spawn (index_offset=N)`
 
 ### 7.4 ComfyUI
 

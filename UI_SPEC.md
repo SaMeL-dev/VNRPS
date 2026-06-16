@@ -254,9 +254,9 @@ https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Instrumen
 
 | 페이지 | 초기 로드 | 인터랙션 호출 |
 |---|---|---|
-| `/` | (정적) stories.ts mock | "지금 플레이" 클릭 → `/play/:id` 네비게이션 |
-| `/story/:id` | (정적) stories.ts mock | "새로 시작" → `/play/:id` 네비게이션, "이어하기" → 활성 세션 있으면 그쪽으로 |
-| `/play/:id` | `GET /scene/state` (활성 세션 복원) | `POST /scene/turn` (SSE), 외 |
+| `/` | (정적) stories.ts mock | FEATURED 카드 클릭 → `/story/:id` 네비게이션 (SPEC §3.1 step 1~2) |
+| `/story/:id` | (정적) stories.ts mock + `useServiceHealth` 마운트 (§6.1) | [새로 시작] → `POST /sessions` → `setSession()` → `/play/:id` (PR #20 e6e79d2), [이어하기] → `GET /sessions?story_id=&sort=last_played` 복원 (없으면 POST 폴백) |
+| `/play/:id` | `GET /scene/state` + `GET /scene/turns` (히스토리 복원) | `POST /scene/turn` (SSE), 외 |
 
 Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교체. MVP는 라나 1작품만 활성이라 클라이언트 mock으로 충분.
 
@@ -397,10 +397,10 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
     - pill-ghost "이어하기"
     - pill-ghost "♥ 팔로우" (Heart icon)
 
-**[새로 시작] vs [이어하기] 분기**
-- 새로 시작: 새 session 생성 (`POST /sessions` Should-Have, 또는 MVP는 default 세션 reset)
-- 이어하기: 활성 세션이 있으면 `/play/:id`로 이동 + 활성 session_id 사용. 없으면 비활성 처리(또는 새 시작과 동일)
-- MVP에서는 둘 다 단순히 `/play/:id`로 이동. 분기 로직은 Should-Have 진입 시 보강
+**[새로 시작] vs [이어하기] 분기 (PR #20 e6e79d2 본격 구현)**
+- 새로 시작: `POST /sessions {story_id}` → 신규 session_id 발급 → `setSession(storyId, sessionId)` → `router.navigate("/play/$id")`. SessionSidebar `handleNewSession`과 동일 패턴 (신규 세션 `sessions_index` 등록 + opening_assets fire-and-forget 트리거 보장).
+- 이어하기: `GET /sessions?story_id=&sort=last_played` 응답의 첫 세션으로 복원. 응답이 비어 있으면 `POST /sessions` 폴백 ("없으면 새 시작과 동일").
+- 두 버튼 모두 진행 중 `isStarting` / `isResuming` 로컬 state로 disabled + 라벨 변경("시작 중…" / "불러오는 중…"). 중복 클릭 방지.
 
 **팔로우 버튼**
 - MVP는 시각적 placeholder. 클릭 시 toast "팔로우 기능은 곧 추가될 예정입니다" 또는 비활성. Phase 3 클라우드 진입 시 활성화
@@ -446,8 +446,9 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 - 카드 클릭 시 진입할 모달들은 Phase 1 후반 또는 Should-Have
 
 #### 5.2.7 API 호출
-- 진입 시: (Phase 1 후반) `GET /stories` + 클라 측 id 매칭. MVP는 stories.ts mock
-- 활성 세션 조회 (이어하기 버튼 활성화 판단): `GET /sessions` 응답 중 해당 story_id의 가장 최근 last_played_at
+- 진입 시: stories.ts mock으로 작품 메타 표시 + `useServiceHealth` 마운트(§6.1, GET /health 30s 폴링 시작). Phase 1 후반 `GET /stories` API 교체 예정
+- [새로 시작] 클릭: `POST /sessions {story_id}` → 신규 session_id 발급 + `sessions_index` 동기 갱신 + opening_assets fire-and-forget
+- [이어하기] 클릭: `GET /sessions?story_id=&sort=last_played` 응답의 첫 항목 복원. 비어 있으면 POST 폴백
 
 ---
 
@@ -550,9 +551,14 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 ```tsx
 <div className="bubble-card max-w-[78%] px-5 py-3"
      style={{ borderRadius: 22, background: "rgba(0,122,255,0.08)" }}>
-  <p className="text-[15px] leading-relaxed text-ink">{turn.text}</p>
+  <p className="text-[15px] leading-relaxed text-ink whitespace-pre-wrap">
+    {formatNarration(turn.text)}
+  </p>
 </div>
 ```
+
+- `whitespace-pre-wrap` (PR #20 1df6e3a): Composer Ctrl+Enter 줄바꿈 손실 회귀 차단. LLM character/narration 본문은 기존 `whitespace-pre-line` 유지.
+- `formatNarration(turn.text)` (PR #20 79cc619): user 버블도 `*손을 흔들며*` 같은 상황 묘사를 narration·character와 동일하게 회색·이탤릭(`text-[#636363]` + `italic`)으로 렌더. 자세한 명세는 §6.4 TextStreamer.
 
 **나레이션·다이얼로그 시각 구분 규칙 (페르소나 마크업 매핑)**
 - `*나레이션*` → narration TurnBlock으로 분리, italic charcoal
@@ -607,12 +613,15 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 ```
 
 - textarea auto-grow: `max-h-40` (160px), 그 이상은 내부 스크롤
-- Enter: 전송 (Shift+Enter: 줄바꿈)
+- **단축키 (PR #20 1df6e3a)**:
+  - `Enter` 단독: 전송 트리거
+  - `Shift+Enter`: 브라우저 기본 줄바꿈
+  - `Ctrl+Enter` / `Cmd+Enter`: 명시적 `\n` 삽입 후 `requestAnimationFrame` + `selectionStart/End`로 커서 위치 복원. 사용자가 줄바꿈 의도로 입력한 `\n`이 전송 트리거되어 DB에 누락되는 회귀(직전 fix 이전 증상) 차단.
 - "다시 생성" 버튼 (🔄): 마지막 LLM 응답 turn에 대해 `POST /scene/turn/regenerate` 호출 → RegenCompareBar 활성화
 - "보내기" 버튼 (➤): `POST /scene/turn` 호출 → SSE 스트림 처리
 
 **Caption row**
-- `text-center text-[11px] text-ash mt-3` "AI가 상황과 대사를 이어 씁니다 · Shift+Enter 줄바꿈"
+- `text-center text-[11px] text-ash mt-3` "AI가 상황과 대사를 이어 씁니다 · Shift+Enter / Ctrl+Enter 줄바꿈"
 
 #### 5.3.6 이미지 인라인 삽입 정책 (`[IMG]` placeholder)
 
@@ -683,6 +692,13 @@ Phase 1 후반 통합 시 `stories.ts` mock은 `GET /stories` 응답으로 교�
 - 랭킹: 작품·세션 랭킹 (Phase 2 자산 수집 기능과 연동)
 - 내 작품: `/episodes` 라우트 (EpisodesBrowser)
 - 프로필: SettingsPanel 진입 또는 사용자 메뉴 드롭다운
+
+**ServiceWarningChips 통합 (PR #20 9b8498b 신규)**
+- 외부 서비스(TTS/ComfyUI/Ollama) 다운 시 황색 배경(`rgba(254, 240, 138, 0.55)` 추정) + `AlertTriangle` 아이콘 chip을 본 헤더 우측 액션 영역 옆에 노출
+- 데이터 소스: `useServiceHealth` 훅 (`frontend/src/hooks/useServiceHealth.ts`) — `GET /health` 30초 폴링 + SSE `error.fallback_applied` (`text_only` / `no_image`) 이벤트 주입 + 30초 후 자동 해제
+- 통합 위치: SiteHeader + Story Head Bar(`routes/play.$id.tsx`) 양쪽 — 모든 페이지에서 외부 서비스 상태 가시
+- 설정값 chip과 시각 구분: 설정 chip은 기본 배경, 경고 chip은 황색 배경 + 아이콘
+- 잔여 안건: UI_SPEC §3 디자인 토큰에 경고 색상 토큰 미정의 상태. ServiceWarningChips는 추정값 사용 — 토큰 확정 후 재조정 필요
 
 ---
 
@@ -757,9 +773,10 @@ export interface SessionSidebarProps {
 ```
 
 **API 매핑**
-- 진입 시: `GET /sessions` → SessionItem[] 변환
-- "+ 새 세션" 클릭: `POST /sessions` (Should-Have) 또는 `POST /scene/branch` 후 자동 전환
-- 세션 아이템 클릭: `<Link to="/play/$id" params={{ id: storyId }}>` + `X-Session-Id` 헤더 자동 부착
+- 진입 시: `GET /sessions?sort=last_played` → SessionItem[] 변환 (의존성: `settings.userId`만, 세션 전환 시 불필요한 refetch 방지)
+- "+ 새 세션" 클릭: `POST /sessions` → 신규 session_id 발급 → `setSession(storyId, sessionId)` → 100ms 마진 후 `fetchSessions()` (PR #19 9e24c16 race 회피 — sessions_index atomic write 완료 보장) → `router.navigate("/play/$id")`
+- 세션 아이템 클릭: `<Link to="/play/$id" params={{ id: storyId }}>` + `handleSessionClick(s)`로 `setSession(s.storyId, s.id)` 호출 (`X-Session-Id` 헤더는 SettingsContext에서 자동 부착)
+- 활성 세션 DELETE 시 (`EpisodeCard.tsx` / Play 헤드 메뉴): DELETE 200 응답 후 `clearSession()` 호출 → `localStorage[vnrps.active_session]` 제거 + 기본값(default) reset → `router.navigate("/")` (PR #20 69e0b02 — 죽은 세션 ID polling 종료 + 404 반복 차단)
 
 **접힘 시 동작 (A안 — v0.1.2)**
 - 사이드바 본체(`fixed left-0 top-0 z-40 ...`) 전체 미렌더. 컴포넌트가 floating 토글 하나만 반환
@@ -810,6 +827,10 @@ type SceneRendererProps = {
 - 청크별 타이핑 속도 조절: 기본 30 chars/sec
 - 음성 재생 시 fragment duration 기반으로 typewriter 속도 보정 (`text_duration / chunk_chars`)
 - voice_mode = "dialogue_only" 시 narration은 즉시 표시 (typewriter 스킵 옵션)
+- **`*...*` 나레이션 회색·이탤릭 렌더링** (PR #20 0503a6b·79cc619):
+  - 완결 패턴 `*content*` → `<span className="italic text-[#636363]">content</span>`
+  - 미완성 패턴 `*content` (스트리밍 중 닫는 `*` 미도착) → 즉시 italic + 회색 적용 (`NARRATION_OPEN_RE = /\*([^*]+)$/`). typewriter 진행 중에도 나레이션 스타일이 한 박자 늦지 않게 즉시 반영
+  - `formatNarration` 함수 export → user 버블에도 동일 패턴 적용(§5.3.4). 사용자 입력 `*손을 흔들며*` 같은 상황 묘사가 narration·character와 동일 스타일로 표시
 
 **props**
 ```typescript
@@ -1520,7 +1541,7 @@ eventSource.addEventListener('text_chunk', (e) => {
 eventSource.addEventListener('audio_fragment', (e) => {
   audioQueue.push(decodeBase64(JSON.parse(e.data).audio_b64));
 });
-// ... 16종 동일 패턴
+// ... 17종 동일 패턴
 ```
 
 `useRegenCandidates` — RegenCompareBar의 후보 풀 상태 관리. `regen_started` 시 새 후보 push, `regen_completed` 시 인디케이터 해제.
@@ -1533,7 +1554,7 @@ eventSource.addEventListener('audio_fragment', (e) => {
 
 1. 사용자가 textarea에 입력 + Enter (또는 ➤ 버튼)
 2. 클라이언트: 입력값 검증 (빈 입력 차단) → user TurnBlock 즉시 push (낙관적 UI) → 입력창 클리어 + 비활성
-3. `POST /scene/turn` SSE 연결 → 이벤트 16종 처리
+3. `POST /scene/turn` SSE 연결 → 이벤트 17종 처리
 4. `turn_started`: 로딩 인디케이터 (라나 아바타 자리에 typing 점 3개)
 5. `text_chunk` 도착: 새 character/narration TurnBlock 마운트 + typewriter 시작
 6. `audio_fragment` 도착: 무음 → 음성 재생 시작, waveform 활성
@@ -1546,7 +1567,8 @@ eventSource.addEventListener('audio_fragment', (e) => {
 | 키 | 동작 | 활성 컨텍스트 |
 |---|---|---|
 | `Enter` | 메시지 전송 | textarea focus |
-| `Shift + Enter` | 줄바꿈 | textarea focus |
+| `Shift + Enter` | 줄바꿈 (브라우저 기본) | textarea focus |
+| `Ctrl + Enter` / `Cmd + Enter` | 줄바꿈 (명시적 `\n` 삽입 + 커서 위치 복원, PR #20 1df6e3a) | textarea focus |
 | `Esc` | 모달·다이얼로그 닫기 / 현재 음성 정지 | 전역 |
 | `Space` | 현재 typewriter 즉시 완료 | Play 화면, modal 없을 때 |
 | `1` `2` `3` | SuggestionsBar 옵션 선택 | Play 화면, modal 없을 때, suggestions 활성 |

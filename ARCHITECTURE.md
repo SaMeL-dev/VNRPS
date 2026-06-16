@@ -650,6 +650,36 @@ def prepare_tts_text(raw_text: str, voice_mode: str) -> str:
     return cleaned
 ```
 
+**Partial TTS 갈래 A (PR #20 9670837·ff314d0·88a540f 신규)**
+
+TC-S02-02 VC-02 음성 첫 fragment 5초 룰을 위해 LLM streaming 중 첫 문장 boundary 검출 시점에 partial TTS를 final과 별도로 spawn하는 패턴. 단일 호출 흐름(`synthesize` 1회)에서 partial/final 2단 호출로 확장.
+
+```python
+# dispatcher.detect_first_sentence_boundary(full_response: str) -> tuple[str, int] | None
+#   - 종결부호(. ? ! ♥) 매칭 + 최소 10자 / 최대 300자 가드
+#   - [CREATE_IMG] 첫 줄 skip + [IMG] placeholder strip 후 본문 첫 문장만 추출
+#   - 반환: (partial_text, consumed_len) 또는 None (boundary 미검출)
+
+# dispatcher.synthesize(text, voice_mode, *, index_offset: int = 0) -> AsyncIterator[AudioFragment]
+#   - index_offset: partial fragment_count → final이 받아 audio_fragment.index 단조 증가 보장
+#   - 프론트 AudioBuffer 순서 재생 안전
+```
+
+**흐름** (orchestrator + regen/manager 공통):
+1. LLM stream loop 안에서 chunk 누적 후 `detect_first_sentence_boundary` 호출
+2. boundary 감지 시 partial spawn (`asyncio.create_task`, 본문 stream과 병렬) + partial_text를 즉시 `text_chunk` SSE로 emit (typewriter 동기 시작)
+3. stream 종료 후 raw_suffix = full_response[partial_consumed_length:] → strip_all_meta_tags → final 합성 (index_offset = partial_fragment_count)
+4. refusal_retry 진입 시 `partial_tts_task.cancel()` (거부 음성 누출 차단). `refusal_retry_count==0` 조건 제거(ff314d0)로 retry 1회차에도 partial 재spawn 가능
+
+**voice_mode 호환성 fallback (88a540f)**
+- partial spawn 직전 `prepare_tts_text(partial_text, voice_mode).strip() == ""` 검증
+- 빈 결과 시(예: voice_mode=dialogue_only + narration-only partial_text) partial skip + final이 전체 합성. SSE 페이로드는 final 단독 호출 동작 그대로
+
+**진단 로그 5종** (orchestrator + regen/manager):
+- `partial spawn` / `partial cancel(refusal | max retry)` / `partial completed (fragments=N duration=Ts)` / `partial skipped (voice_mode strips)` / `final spawn (index_offset=N)`
+
+**휘발성 정책**: regen/manager 경로는 합본 WAV 디스크 저장 생략(API_SPEC §5.13.3 `preserve_audio=false` 정합). orchestrator 경로만 final 종료 후 합본 WAV 영속화.
+
 ### 3.6 Image Adapter (ComfyUI)
 
 **자원 위치: GPU (RTX 4070 Ti 12GB 전용)**
@@ -1428,17 +1458,22 @@ VNRPS/
 │   │   │   ├── TurnMenu.tsx         # v0.2.3 신규: 턴 ⋯ 메뉴
 │   │   │   ├── RegenCompareBar.tsx  # v0.2.3 신규: 답변 비교 UI
 │   │   │   ├── EpisodesBrowser.tsx  # v0.2.3 신규: 작품·에피소드 모아보기
-│   │   │   └── EpisodeCard.tsx      # v0.2.3 신규
+│   │   │   ├── EpisodeCard.tsx      # v0.2.3 신규
+│   │   │   ├── ConfirmDialog.tsx    # v0.2.14 신규: Radix AlertDialog (턴 삭제·세션 삭제·분기 등, UI_SPEC §6.14)
+│   │   │   ├── GaugePanel.tsx       # v0.2.15 신규: UI_SPEC §6.15 호감도·굴복도·단계 + Sidebar 하단 슬롯
+│   │   │   └── ServiceWarningChips.tsx # PR #20 9b8498b 신규: 외부 서비스 다운 chip (TC-S01-05, SiteHeader + Story Head Bar 통합)
 │   │   ├── hooks/
 │   │   │   ├── useAudioQueue.ts
 │   │   │   ├── useSceneStream.ts
-│   │   │   └── useRegenCandidates.ts  # v0.2.3 신규
+│   │   │   ├── useRegenCandidates.ts  # v0.2.3 신규
+│   │   │   └── useServiceHealth.ts    # PR #20 9b8498b 신규: GET /health 30s 폴링 + SSE error.fallback_applied 주입
 │   │   ├── data/                     # v0.2.7 신규: MVP 정적 mock (Phase 1 후반 API 응답으로 교체)
 │   │   │   ├── mockSessions.ts       # v0.2.11 deprecated: SessionItem 타입만 유지, 배열은 GET /sessions로 대체
-│   │   │   └── stories.ts            # UI_SPEC §4.4 Story 타입 + 작품 목록
+│   │   │   └── stories.ts            # UI_SPEC §4.4 Story 타입 + 작품 목록 (PR #20 e6e79d2 이후 /story/$id 라우터에서 본격 사용)
 │   │   └── contexts/
 │   │       ├── SettingsContext.tsx
-│   │       └── SidebarContext.tsx       # v0.2.9 신규: 사이드바 collapsed 전역 공유 (UI_SPEC §6.2 A안)
+│   │       ├── SidebarContext.tsx       # v0.2.9 신규: 사이드바 collapsed 전역 공유 (UI_SPEC §6.2 A안)
+│   │       └── GaugeContext.tsx         # v0.2.15 신규: useGauge() Context hook (UI_SPEC §6.15.3)
 │   └── public/
 │
 ├── stories/
