@@ -1159,7 +1159,30 @@ export default function Play() {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter") {
+      // Ctrl+Enter 또는 Shift+Enter → 줄바꿈 삽입 (기본 동작 허용)
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        // Ctrl+Enter: 브라우저 기본 동작(줄바꿈)이 작동하지 않는 경우를 위해 명시적 삽입
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const el = e.currentTarget;
+          const start = el.selectionStart;
+          const end = el.selectionEnd;
+          const newValue =
+            inputText.substring(0, start) + "\n" + inputText.substring(end);
+          setInputText(newValue);
+          // 커서 위치를 줄바꿈 다음으로 이동 (React state 반영 후 처리)
+          requestAnimationFrame(() => {
+            el.selectionStart = start + 1;
+            el.selectionEnd = start + 1;
+            el.style.height = "auto";
+            el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+          });
+        }
+        // Shift+Enter: 브라우저 기본 동작(줄바꿈) 그대로 허용
+        return;
+      }
+      // Enter 단독 → 전송
       e.preventDefault();
       sendTurn(inputText);
     }
@@ -1720,7 +1743,7 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay, onStop }: Turn
           className="bubble-card max-w-[78%] px-5 py-3"
           style={{ borderRadius: 22, background: "rgba(0,122,255,0.08)" }}
         >
-          <p className="text-[15px] leading-relaxed text-[#000000]">{turn.text}</p>
+          <p className="text-[15px] leading-relaxed text-[#000000] whitespace-pre-wrap">{turn.text}</p>
         </div>
       </div>
     );
