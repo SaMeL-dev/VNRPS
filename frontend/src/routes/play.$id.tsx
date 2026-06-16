@@ -57,12 +57,14 @@ import { useGauge } from "../contexts/GaugeContext";
 import { useSceneStream } from "../hooks/useSceneStream";
 import { useAudioQueue } from "../hooks/useAudioQueue";
 import { useRegenCandidates } from "../hooks/useRegenCandidates";
+import { useServiceHealth } from "../hooks/useServiceHealth";
 
 import SceneRenderer from "../components/SceneRenderer";
 import TextStreamer from "../components/TextStreamer";
 import SuggestionsBar from "../components/SuggestionsBar";
 import TurnMenu from "../components/TurnMenu";
 import RegenCompareBar from "../components/RegenCompareBar";
+import ServiceWarningChips from "../components/ServiceWarningChips";
 import {
   TurnDeleteDialog,
   BranchDialog,
@@ -290,6 +292,10 @@ export default function Play() {
   // GaugeContext — memory_updated(gauge_changed) 수신 시 GaugePanel 갱신
   const { updateFromSSE: updateGauge } = useGauge();
 
+  // 외부 서비스 경고 chip (SPEC §3.1 에러 케이스 / SPEC §4.4)
+  // GET /health 폴링 + SSE error 이벤트 결합
+  const { warnings: serviceWarnings, notifySseError } = useServiceHealth();
+
   // 현재 스트리밍 중인 턴 ID ref (클로저 문제 방지)
   const streamingTurnIdRef = useRef<number | null>(null);
 
@@ -494,9 +500,12 @@ export default function Play() {
       } else {
         // fatal: false → Toast 경고 + 폴백 진행
         showToast(`오류: ${payload.message}`, 5000);
+        // 서비스 다운 경고 chip 등록 (SPEC §3.1 / §4.4)
+        // fallback_applied가 "text_only" / "no_image" 등인 경우만 chip 등록됨
+        notifySseError(payload);
       }
     },
-    [showToast]
+    [showToast, notifySseError]
   );
 
   // Regen SSE 핸들러
@@ -1210,6 +1219,9 @@ export default function Play() {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* 외부 서비스 경고 chip (SPEC §3.1 / §4.4) — 설정값 chip과 황색으로 구분 */}
+            <ServiceWarningChips warnings={serviceWarnings} />
+
             {/* TTS 토글 */}
             <button
               onClick={() =>
