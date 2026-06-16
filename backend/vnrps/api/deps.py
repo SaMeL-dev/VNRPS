@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -72,6 +73,9 @@ class _AppServices:
         self._db_engines: dict[str, object] = {}
         self._session_factories: dict[str, object] = {}
         self._embedding_services: dict[str, EmbeddingService] = {}
+        # 세션 키별 engine init 직렬화 lock. asyncio.Lock 자체는 동일 이벤트 루프
+        # 안에서만 의미가 있으므로 startup 이후 첫 호출 시 lazy 생성.
+        self._engine_init_locks: dict[str, asyncio.Lock] = {}
 
     def resolve_chroma_db_path(
         self, story_id: str, user_id: str, session_id: str
@@ -120,11 +124,30 @@ class _AppServices:
         )
 
     async def get_db_session_factory(self, story_id: str, user_id: str, session_id: str):
-        """세션별 SQLite engine + session factory를 캐시하여 반환."""
+        """세션별 SQLite engine + session factory를 캐시하여 반환.
+
+        동시 호출 race 방지:
+        같은 ``key`` 에 대해 두 코루틴이 동시에 미초기화 분기를 통과하면 양쪽 모두
+        ``init_engine`` 을 호출, ``Base.metadata.create_all`` 의 ``checkfirst`` 가
+        connect 직후의 stale view를 보고 통과하면서 "table turns already exists"
+        race 발생. 키별 ``asyncio.Lock`` 으로 직렬화하여 차단.
+        """
         from vnrps.db.engine import init_engine, make_session_factory
 
         key = f"{story_id}/{user_id}/{session_id}"
-        if key not in self._session_factories:
+        # fast path: 캐시 히트 시 lock 무관
+        if key in self._session_factories:
+            return self._session_factories[key]
+
+        lock = self._engine_init_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._engine_init_locks[key] = lock
+
+        async with lock:
+            # double-check: 첫 코루틴이 init 완료한 경우 재초기화 차단
+            if key in self._session_factories:
+                return self._session_factories[key]
             db_path = self.settings_manager.resolve_db_path(story_id, user_id, session_id)
             engine = await init_engine(db_path)
             self._db_engines[key] = engine

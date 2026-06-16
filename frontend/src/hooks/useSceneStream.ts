@@ -16,7 +16,7 @@
  *     15. turn_paused  16. branch_failed  17. error
  */
 
-import { useRef, useCallback, useState } from "react";
+import { useRef, useCallback, useState, useEffect } from "react";
 
 // ---- 페이로드 타입 (API_SPEC §6.3) ----
 
@@ -242,6 +242,16 @@ export function useSceneStream(handlers: SceneStreamHandlers): SceneStreamReturn
   // (POST /scene/turn은 EventSource로 직접 연결 불가)
   const abortControllerRef = useRef<AbortController | null>(null);
 
+  // handlers를 ref로 안정화 (안건 1 fix):
+  // handlers 객체는 play.$id.tsx 매 render마다 새 참조로 생성됨.
+  // gauge_changed SSE → setCharacters → re-render → handlers 새 참조 →
+  // startStream 재생성 cascade가 오디오 fragment dequeue 타이밍에 영향을 줌.
+  // ref를 통해 항상 최신 handlers를 참조하되, startStream 의존성에서 handlers를 제거.
+  const handlersRef = useRef<SceneStreamHandlers>(handlers);
+  useEffect(() => {
+    handlersRef.current = handlers;
+  });
+
   const stopStream = useCallback(() => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -306,7 +316,9 @@ export function useSceneStream(handlers: SceneStreamHandlers): SceneStreamReturn
 
             for (const rawEvent of events) {
               if (!rawEvent.trim()) continue;
-              parseAndDispatch(rawEvent, handlers, (nextStatus) => setStatus(nextStatus));
+              // handlersRef.current 사용: SSE 파싱 루프가 항상 최신 handlers를 참조.
+              // startStream 의존성에 handlers를 포함하지 않으므로 re-render 시 재생성 없음.
+              parseAndDispatch(rawEvent, handlersRef.current, (nextStatus) => setStatus(nextStatus));
             }
           }
 
@@ -324,7 +336,8 @@ export function useSceneStream(handlers: SceneStreamHandlers): SceneStreamReturn
         }
       })();
     },
-    [handlers]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []  // handlers는 handlersRef.current로 접근 — 의존성 불필요
   );
 
   return { status, lastError, startStream, stopStream };

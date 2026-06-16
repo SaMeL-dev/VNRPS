@@ -12,21 +12,59 @@ import { useEffect, useRef, useState, useCallback, type ReactNode } from "react"
 
 const DEFAULT_CPS = 30; // chars per second 기본값
 
+// 완결된 *...* 패턴 (캡처 그룹 포함 — split에서 구분자 보존)
 const NARRATION_RE = /(\*[^*]+\*)/g;
+// 미완성 *... 패턴 (typewriter 중 닫는 * 미도착 시)
+const NARRATION_OPEN_RE = /\*([^*]+)$/;
 
-function formatNarration(text: string): ReactNode {
+/**
+ * *...*를 회색·이탤릭 span으로 변환.
+ * 스트리밍 중 닫는 * 미도착 상태(미완성 패턴)도 처리:
+ *   "안녕! *손을 흔들" → *이후 텍스트를 이탤릭+회색으로 미리 렌더링.
+ * 이렇게 하면 typewriter 진행 중에도 나레이션 스타일이 즉시 반영됨.
+ */
+export function formatNarration(text: string): ReactNode {
+  // 1) 완결된 패턴 분리
   const parts = text.split(NARRATION_RE);
-  if (parts.length === 1) return text;
-  return parts.map((part, i) => {
-    if (part.startsWith("*") && part.endsWith("*")) {
+  if (parts.length === 1) {
+    // 완결된 패턴 없음 — 미완성 패턴 확인
+    const openMatch = NARRATION_OPEN_RE.exec(text);
+    if (!openMatch) return text;
+    const openIdx = text.indexOf("*");
+    return (
+      <>
+        <span>{text.slice(0, openIdx)}</span>
+        <span className="italic text-[#636363]">{openMatch[1]}</span>
+      </>
+    );
+  }
+
+  // 2) 완결된 패턴이 1개 이상 존재
+  const nodes = parts.map((part, i) => {
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      // 완결된 나레이션
       return (
         <span key={i} className="italic text-[#636363]">
           {part.slice(1, -1)}
         </span>
       );
     }
+    // 마지막 조각에 미완성 패턴이 있는지 확인
+    if (i === parts.length - 1) {
+      const openMatch = NARRATION_OPEN_RE.exec(part);
+      if (openMatch) {
+        const openIdx = part.indexOf("*");
+        return (
+          <span key={i}>
+            {part.slice(0, openIdx)}
+            <span className="italic text-[#636363]">{openMatch[1]}</span>
+          </span>
+        );
+      }
+    }
     return <span key={i}>{part}</span>;
   });
+  return <>{nodes}</>;
 }
 
 interface TextStreamerProps {

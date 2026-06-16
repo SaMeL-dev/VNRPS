@@ -188,7 +188,18 @@ class EmbeddingService:
         logger.debug("ChromaDB delete: %s", entry_ids)
 
     def close(self) -> None:
-        """리소스 정리. ChromaDB client 참조 해제."""
+        """리소스 정리. ChromaDB client close → SQLite 파일 핸들 해제.
+
+        Windows에서는 단순 참조 해제만으로 chroma.sqlite3 잠금이 풀리지 않아
+        세션 폴더 삭제 시 ``WinError 32`` 발생. 1.0+ 부터 ``client.close()`` 가
+        SharedSystem 참조 카운트를 감소시키고 마지막 참조에서 system.stop()을
+        호출해 모든 SQLite 연결을 닫는다.
+        """
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("ChromaDB client.close() 실패: %s", exc)
         self._client = None
         self._collection = None
         self._initialized = False

@@ -57,12 +57,14 @@ import { useGauge } from "../contexts/GaugeContext";
 import { useSceneStream } from "../hooks/useSceneStream";
 import { useAudioQueue } from "../hooks/useAudioQueue";
 import { useRegenCandidates } from "../hooks/useRegenCandidates";
+import { useServiceHealth } from "../hooks/useServiceHealth";
 
 import SceneRenderer from "../components/SceneRenderer";
-import TextStreamer from "../components/TextStreamer";
+import TextStreamer, { formatNarration } from "../components/TextStreamer";
 import SuggestionsBar from "../components/SuggestionsBar";
 import TurnMenu from "../components/TurnMenu";
 import RegenCompareBar from "../components/RegenCompareBar";
+import ServiceWarningChips from "../components/ServiceWarningChips";
 import {
   TurnDeleteDialog,
   BranchDialog,
@@ -196,7 +198,7 @@ export default function Play() {
   // 파일 기반 라우팅: Route.useParams()로 타입 안전하게 파라미터 접근 (UI_SPEC §4.2)
   const { id: storyId } = Route.useParams();
   const navigate = useNavigate();
-  const { settings, updateSettings, setSession } = useSettings();
+  const { settings, updateSettings, setSession, clearSession } = useSettings();
 
   // 트랜스크립트
   const [turns, setTurns] = useState<TurnEntry[]>([]);
@@ -289,6 +291,10 @@ export default function Play() {
 
   // GaugeContext — memory_updated(gauge_changed) 수신 시 GaugePanel 갱신
   const { updateFromSSE: updateGauge } = useGauge();
+
+  // 외부 서비스 경고 chip (SPEC §3.1 에러 케이스 / SPEC §4.4)
+  // GET /health 폴링 + SSE error 이벤트 결합
+  const { warnings: serviceWarnings, notifySseError } = useServiceHealth();
 
   // 현재 스트리밍 중인 턴 ID ref (클로저 문제 방지)
   const streamingTurnIdRef = useRef<number | null>(null);
@@ -494,9 +500,12 @@ export default function Play() {
       } else {
         // fatal: false → Toast 경고 + 폴백 진행
         showToast(`오류: ${payload.message}`, 5000);
+        // 서비스 다운 경고 chip 등록 (SPEC §3.1 / §4.4)
+        // fallback_applied가 "text_only" / "no_image" 등인 경우만 chip 등록됨
+        notifySseError(payload);
       }
     },
-    [showToast]
+    [showToast, notifySseError]
   );
 
   // Regen SSE 핸들러
@@ -859,6 +868,12 @@ export default function Play() {
             "X-Story-Id": storyId,
           },
         });
+        // 세션이 삭제됐거나 존재하지 않는 경우 polling 즉시 종료 (dead session 방지)
+        if (res.status === 404 || res.status === 410) {
+          stopped = true;
+          clearInterval(interval);
+          return;
+        }
         if (!res.ok) return;
         const hist: TurnsHistoryResponse = await res.json();
         const t0 = hist.turns.find((t) => t.turn_id === 0);
@@ -1150,7 +1165,30 @@ export default function Play() {
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter") {
+      // Ctrl+Enter 또는 Shift+Enter → 줄바꿈 삽입 (기본 동작 허용)
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        // Ctrl+Enter: 브라우저 기본 동작(줄바꿈)이 작동하지 않는 경우를 위해 명시적 삽입
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const el = e.currentTarget;
+          const start = el.selectionStart;
+          const end = el.selectionEnd;
+          const newValue =
+            inputText.substring(0, start) + "\n" + inputText.substring(end);
+          setInputText(newValue);
+          // 커서 위치를 줄바꿈 다음으로 이동 (React state 반영 후 처리)
+          requestAnimationFrame(() => {
+            el.selectionStart = start + 1;
+            el.selectionEnd = start + 1;
+            el.style.height = "auto";
+            el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+          });
+        }
+        // Shift+Enter: 브라우저 기본 동작(줄바꿈) 그대로 허용
+        return;
+      }
+      // Enter 단독 → 전송
       e.preventDefault();
       sendTurn(inputText);
     }
@@ -1210,6 +1248,9 @@ export default function Play() {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* 외부 서비스 경고 chip (SPEC §3.1 / §4.4) — 설정값 chip과 황색으로 구분 */}
+            <ServiceWarningChips warnings={serviceWarnings} />
+
             {/* TTS 토글 */}
             <button
               onClick={() =>
@@ -1511,8 +1552,14 @@ export default function Play() {
               "X-Story-Id": storyId,
             },
           })
-            .then(() => {
+            .then((res) => {
+              if (!res.ok) {
+                showToast("세션 삭제에 실패했습니다. 다시 시도해주세요.", 4000);
+                return;
+              }
               showToast("세션이 삭제됐습니다.", 2000);
+              // localStorage.vnrps.active_session 정리 → 죽은 세션 ID polling 차단
+              clearSession();
               setTimeout(() => void navigate({ to: "/" }), 1500);
             })
             .catch(() => {
@@ -1708,7 +1755,7 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay, onStop }: Turn
           className="bubble-card max-w-[78%] px-5 py-3"
           style={{ borderRadius: 22, background: "rgba(0,122,255,0.08)" }}
         >
-          <p className="text-[15px] leading-relaxed text-[#000000]">{turn.text}</p>
+          <p className="text-[15px] leading-relaxed text-[#000000] whitespace-pre-wrap">{formatNarration(turn.text)}</p>
         </div>
       </div>
     );

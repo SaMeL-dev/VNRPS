@@ -29,6 +29,100 @@ _WAV_HEADER_SIZE = 44
 # 32000 Hz * 1 channel * 2 bytes = 64000 bytes/sec ≈ 1초
 _CHUNK_THRESHOLD = 64000
 
+# ── Sentence boundary detector (갈래 A — LLM streaming 중 첫 문장 부분 TTS) ──
+#
+# LLM streaming 중 누적된 buffer에서 "첫 문장 끝" 또는 "첫 본문 라인 끝"을
+# 검출하여 partial TTS spawn 타이밍을 결정한다. 후속 본문은 stream 종료 후 final TTS.
+#
+# 규칙 (Orchestrator/Regen이 동일 규칙 공유):
+#  1) 첫 줄이 `[CREATE_IMG: ...]`로 시작하면 그 줄 끝까지는 본문 아님 → skip
+#  2) 본문 시작 후 다음 패턴 중 하나로 첫 문장 종료 감지:
+#     - 종결부호 [。.!?♡♥] + (공백/줄바꿈/문자열 끝)
+#     - 줄바꿈 2회 연속 (문단 경계)
+#     - 본문 누적이 _PARTIAL_MAX_CHARS 초과 시 강제 boundary
+#  3) 최소 길이 가드: 본문 첫 문장이 _PARTIAL_MIN_CHARS 미만이면 다음 boundary 대기
+#  4) `[IMG]` placeholder는 partial 결과에서 strip (TTS 텍스트에 포함 X)
+#  5) `[CREATE_IMG: ...]`가 매칭되지 않은 채 ']'가 안 닫혔으면 미완성 → 대기
+
+_SENTENCE_END_RE = re.compile(r"[。\.!\?♡♥]+(?:\s|\n|$)")
+_DOUBLE_NEWLINE_RE = re.compile(r"\n\s*\n")
+_CREATE_IMG_LINE_RE = re.compile(r"^\s*\[CREATE_IMG:[^\]]*\](?:\n|$)")
+_IMG_PLACEHOLDER = "[IMG]"
+# v0.2.16 갈래 A 임계값
+_PARTIAL_MIN_CHARS = 10
+_PARTIAL_MAX_CHARS = 300
+
+
+def detect_first_sentence_boundary(
+    buffer: str,
+    *,
+    min_chars: int = _PARTIAL_MIN_CHARS,
+    max_chars: int = _PARTIAL_MAX_CHARS,
+) -> tuple[str, int] | None:
+    """누적 buffer에서 첫 문장(또는 첫 본문 라인) 종료 지점을 찾는다.
+
+    Args:
+        buffer: LLM stream 누적 텍스트 (메타 태그 미파싱 raw).
+        min_chars: 본문 첫 문장 최소 길이. 미달이면 None 반환.
+        max_chars: 본문 누적 강제 boundary 임계.
+
+    Returns:
+        (partial_text, consumed_length) 또는 None.
+        - partial_text: TTS에 넘길 본문 부분 (CREATE_IMG 제거 + IMG placeholder strip).
+        - consumed_length: buffer에서 partial 영역이 차지한 길이 (CREATE_IMG 줄 포함).
+        None이면 boundary 미검출 (계속 대기).
+
+    검출 실패는 두 가지:
+    1) CREATE_IMG가 미완성 (']' 미도달) → None
+    2) CREATE_IMG 이후 본문이 min_chars 미달 또는 boundary 패턴 미매칭 → None
+    """
+    if not buffer:
+        return None
+
+    # 1) [CREATE_IMG: ...] 첫 줄이 있으면 본문 시작 offset 계산
+    body_start = 0
+    stripped = buffer.lstrip()
+    leading_skip = len(buffer) - len(stripped)
+    if stripped.startswith("[CREATE_IMG:"):
+        # 닫는 ']' + 줄바꿈까지 도달했는지 확인
+        m = _CREATE_IMG_LINE_RE.match(stripped)
+        if m is None:
+            # 미완성 → 대기
+            return None
+        body_start = leading_skip + m.end()
+
+    body = buffer[body_start:]
+    if not body:
+        return None
+
+    # 2) 본문에서 boundary 검출 (이중 줄바꿈 → 종결부호 순)
+    boundary_end: int | None = None
+
+    dbl_m = _DOUBLE_NEWLINE_RE.search(body)
+    if dbl_m is not None:
+        boundary_end = dbl_m.end()
+
+    sent_m = _SENTENCE_END_RE.search(body)
+    if sent_m is not None:
+        if boundary_end is None or sent_m.end() < boundary_end:
+            boundary_end = sent_m.end()
+
+    # 3) 강제 boundary (max_chars 초과)
+    if boundary_end is None and len(body) >= max_chars:
+        boundary_end = max_chars
+
+    if boundary_end is None:
+        return None
+
+    # 4) 최소 길이 가드
+    partial_body = body[:boundary_end]
+    cleaned_body = partial_body.replace(_IMG_PLACEHOLDER, "").strip()
+    if len(cleaned_body) < min_chars:
+        return None
+
+    consumed_length = body_start + boundary_end
+    return cleaned_body, consumed_length
+
 
 def build_wav(
     pcm_data: bytes,
@@ -118,7 +212,18 @@ class TTSDispatcher:
         self,
         text: str,
         voice_mode: str = "dialogue_only",
+        *,
+        index_offset: int = 0,
     ) -> AsyncIterator[AudioFragment]:
+        """GPT-SoVITS POST /tts 호출 → AudioFragment 스트림 yield.
+
+        Args:
+            text: 합성할 본문.
+            voice_mode: dialogue_only | full.
+            index_offset: yield되는 fragment.index의 시작값. 갈래 A 부분 TTS에서
+                partial→final 직렬 호출 시 final 측이 partial fragment 개수만큼
+                offset을 받아 index 단조 증가를 보장한다.
+        """
         prepared = prepare_tts_text(text, voice_mode)
         if not prepared:
             return
@@ -134,7 +239,7 @@ class TTSDispatcher:
             "media_type": "wav",
         }
 
-        idx = 0
+        idx = index_offset
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             async with client.stream("POST", f"{self._host}/tts", json=payload) as resp:
                 resp.raise_for_status()

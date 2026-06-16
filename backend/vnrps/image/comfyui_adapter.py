@@ -83,8 +83,21 @@ class ComfyUIAdapter:
                             f"ComfyUI generation failed: {status.get('messages', '')}"
                         )
                     if status.get("completed", False) or "outputs" in data[prompt_id]:
-                        outputs = data[prompt_id]["outputs"]
-                        image_info = next(iter(outputs.values()))["images"][0]
+                        outputs = data[prompt_id].get("outputs") or {}
+                        # PEP 479: async 함수 안에서 next(iter(...)) 가 StopIteration을
+                        # raise하면 "coroutine raised StopIteration" RuntimeError로 변환됨.
+                        # 빈 outputs / images 누락 케이스를 명시 처리.
+                        node_output = None
+                        for value in outputs.values():
+                            images = (value or {}).get("images") or []
+                            if images:
+                                node_output = images[0]
+                                break
+                        if node_output is None:
+                            # 폴링 중 일시적으로 outputs가 비어있을 수 있어 계속 폴링
+                            await asyncio.sleep(self._poll_interval)
+                            continue
+                        image_info = node_output
                         img_resp = await client.get(
                             f"{self._host}/view",
                             params={

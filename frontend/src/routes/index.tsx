@@ -54,7 +54,7 @@ function HomePage() {
           {/* CTA 버튼 행 */}
           <div className="flex justify-center gap-3 mt-8 flex-wrap">
             <Link
-              to="/play/$id"
+              to="/story/$id"
               params={{ id: "lana_default" }}
               className="pill-primary inline-flex items-center gap-2"
             >
@@ -103,7 +103,7 @@ function HomePage() {
         </div>
 
         <Link
-          to="/play/$id"
+          to="/story/$id"
           params={{ id: featured.id }}
           className="bubble-card overflow-hidden p-3 group block"
           style={{ borderRadius: 22 }}
@@ -187,7 +187,7 @@ function HomePage() {
         <div className="grid grid-cols-2 md:grid-cols-4 gap-5">
           {/* 라나 카드 */}
           <Link
-            to="/play/$id"
+            to="/story/$id"
             params={{ id: "lana_default" }}
             className="group"
           >

@@ -62,7 +62,7 @@ export default function EpisodeCard({
   onUpdated,
 }: EpisodeCardProps) {
   const router = useRouter();
-  const { setSession } = useSettings();
+  const { setSession, clearSession } = useSettings();
 
   // ⋯ 드롭다운 상태
   const [menuOpen, setMenuOpen] = useState(false);
@@ -246,8 +246,10 @@ export default function EpisodeCard({
       // 삭제 성공 → 목록에서 제거 (SPEC S-20 step 8)
       onDeleted();
 
-      // 활성 세션이 삭제된 경우 → 메인 화면으로 복귀 (SPEC S-20 step 9)
+      // 활성 세션이 삭제된 경우 → localStorage 정리 + 메인 화면으로 복귀 (SPEC S-20 step 9)
       if (activeSessionId === session.session_id) {
+        // localStorage.vnrps.active_session 정리 → 죽은 세션 ID polling 차단
+        clearSession();
         await router.navigate({ to: "/" });
       }
     } catch (err) {
