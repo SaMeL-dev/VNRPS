@@ -10,9 +10,17 @@
  *
  * MVP: stories.ts 정적 mock 사용 (API_SPEC §5.22 GET /stories는 Phase 1 후반 교체)
  * SPEC §3.1 흐름: 메인 카드 클릭 → /story/:id → [시작하기] 클릭 → /play/:id
+ *
+ * v0.2.x 수정:
+ *   [새로 시작] POST /sessions → setSession → navigate (SessionSidebar.handleNewSession 패턴)
+ *   [이어하기]  GET /sessions?story_id=&sort=last_played → 최신 세션 복원 또는 POST /sessions 폴백
+ *   UI_SPEC §5.2.3 케이스 A 적용:
+ *     "이어하기: 활성 세션이 있으면 /play/:id로 이동 + 활성 session_id 사용. 없으면 새 시작과 동일"
+ *     "활성 세션 조회: GET /sessions 응답 중 해당 story_id의 가장 최근 last_played_at" (§5.2.7)
  */
 
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { useState } from "react";
+import { createFileRoute, Link, useRouter } from "@tanstack/react-router";
 import {
   ArrowLeft,
   Play,
@@ -25,6 +33,7 @@ import {
   BarChart3,
 } from "lucide-react";
 import { getStoryById } from "../data/stories";
+import { useSettings } from "../contexts/SettingsContext";
 
 export const Route = createFileRoute("/story/$id")({
   component: StoryDetail,
@@ -67,10 +76,130 @@ const MOCK_META: Record<
   },
 };
 
+// ---- API 응답 타입 (API_SPEC §5.19.3 + §5.18.3) ----
+interface PostSessionsResponse {
+  session_id: string;
+  story_id: string;
+  user_id: string;
+  title: string;
+  created_at: string;
+  current_turn_id: number;
+  "session.db_path": string;
+}
+
+interface GetSessionItem {
+  session_id: string;
+  story_id: string;
+  title: string;
+  thumbnail_path: string | null;
+  thumbnail_url: string;
+  created_at: string;
+  last_played_at: string;
+  turn_count: number;
+  current_day: number;
+  current_time_of_day: string;
+  parent_session_id: string | null;
+  branched_from_turn_id: number | null;
+}
+
+interface GetSessionsResponse {
+  user_id: string;
+  total: number;
+  sessions: GetSessionItem[];
+}
+
 function StoryDetail() {
   const { id } = Route.useParams();
   const story = getStoryById(id);
   const meta = MOCK_META[id];
+  const { settings, setSession } = useSettings();
+  const router = useRouter();
+
+  // 로딩 상태 (중복 클릭 방지)
+  const [isStarting, setIsStarting] = useState(false);
+  const [isResuming, setIsResuming] = useState(false);
+
+  // ---- [새로 시작] — POST /sessions → setSession → navigate ----
+  // SessionSidebar.handleNewSession 패턴 (SessionSidebar.tsx:137~174) 그대로 적용
+  const handleNewStart = async () => {
+    if (isStarting || isResuming) return;
+    setIsStarting(true);
+    try {
+      const res = await fetch("/sessions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-User-Id": settings.userId,
+        },
+        body: JSON.stringify({ story_id: id }),
+      });
+
+      if (!res.ok) {
+        console.error("[StoryDetail] POST /sessions 실패:", res.status);
+        return;
+      }
+
+      const data = await res.json() as PostSessionsResponse;
+      // sessions_index.json 갱신 + localStorage 영속화
+      setSession(data.story_id, data.session_id, settings.userId);
+      await router.navigate({ to: "/play/$id", params: { id: data.story_id } });
+    } catch (err) {
+      console.error("[StoryDetail] POST /sessions 네트워크 오류:", err);
+    } finally {
+      setIsStarting(false);
+    }
+  };
+
+  // ---- [이어하기] — GET /sessions → 최근 세션 복원 또는 폴백 ----
+  // UI_SPEC §5.2.3 케이스 A:
+  //   "활성 세션 조회: GET /sessions 응답 중 해당 story_id의 가장 최근 last_played_at" (§5.2.7)
+  //   "없으면 새 시작과 동일" (새 세션 POST)
+  const handleResume = async () => {
+    if (isStarting || isResuming) return;
+    setIsResuming(true);
+    try {
+      const res = await fetch(
+        `/sessions?story_id=${encodeURIComponent(id)}&sort=last_played`,
+        {
+          headers: { "X-User-Id": settings.userId },
+        }
+      );
+
+      if (res.ok) {
+        const data = await res.json() as GetSessionsResponse;
+        // sort=last_played 이므로 첫 번째 항목이 가장 최근 세션
+        const found = data.sessions.find((s) => s.story_id === id);
+        if (found) {
+          setSession(found.story_id, found.session_id, settings.userId);
+          await router.navigate({ to: "/play/$id", params: { id: found.story_id } });
+          return;
+        }
+      }
+
+      // 세션이 없거나 GET 실패 → 새로 시작 폴백 (UI_SPEC §5.2.3 "없으면 새 시작과 동일")
+      const createRes = await fetch("/sessions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-User-Id": settings.userId,
+        },
+        body: JSON.stringify({ story_id: id }),
+      });
+
+      if (!createRes.ok) {
+        console.error("[StoryDetail] 이어하기 폴백 POST /sessions 실패:", createRes.status);
+        return;
+      }
+
+      const created = await createRes.json() as PostSessionsResponse;
+      setSession(created.story_id, created.session_id, settings.userId);
+      await router.navigate({ to: "/play/$id", params: { id: created.story_id } });
+    } catch (err) {
+      console.error("[StoryDetail] 이어하기 네트워크 오류:", err);
+    } finally {
+      setIsResuming(false);
+    }
+  };
 
   // 스토리 없을 때 fallback
   if (!story) {
@@ -215,24 +344,26 @@ function StoryDetail() {
 
               {/* pill 행: [새로 시작] / [이어하기] / [팔로우] (UI_SPEC §5.2.3) */}
               <div className="mt-auto flex gap-3 flex-wrap">
-                {/* 새로 시작 → /play/:id (SPEC §3.1 흐름 step 3) */}
-                <Link
-                  to="/play/$id"
-                  params={{ id }}
-                  className="pill-primary inline-flex items-center gap-2"
+                {/* 새로 시작 → POST /sessions → setSession → navigate (API_SPEC §5.19) */}
+                <button
+                  className="pill-primary inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                  onClick={handleNewStart}
+                  disabled={isStarting || isResuming}
+                  aria-label="새 세션 생성 후 플레이 시작"
                 >
                   <Play className="h-4 w-4 fill-current" />
-                  시작하기
-                </Link>
+                  {isStarting ? "시작 중…" : "새로 시작"}
+                </button>
 
-                {/* 이어하기 — MVP는 /play/:id 동일 진입 (UI_SPEC §5.2.3 MVP 분기 명세) */}
-                <Link
-                  to="/play/$id"
-                  params={{ id }}
-                  className="pill-ghost inline-flex items-center gap-2"
+                {/* 이어하기 — GET /sessions → 최근 세션 복원 또는 POST 폴백 (UI_SPEC §5.2.3, §5.2.7) */}
+                <button
+                  className="pill-ghost inline-flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                  onClick={handleResume}
+                  disabled={isStarting || isResuming}
+                  aria-label="가장 최근 세션 이어서 플레이"
                 >
-                  이어하기
-                </Link>
+                  {isResuming ? "불러오는 중…" : "이어하기"}
+                </button>
 
                 {/* 팔로우 — MVP placeholder (UI_SPEC §5.2.3) */}
                 <button
