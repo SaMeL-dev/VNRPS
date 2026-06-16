@@ -456,8 +456,16 @@ class Orchestrator:
         messages = self._build_messages(working_context, user_input)
 
         # ── 6. LLM 스트리밍 호출 + text_chunk 수집 ──
-        # 갈래 A (v0.2.16): LLM streaming 중 첫 문장 boundary 검출 시 즉시 partial TTS
-        # task spawn. stream 종료 후 final TTS는 "본문 - first_sentence"만 합성.
+        # 갈래 A (v0.2.16) + 옵션 3 (TC-S02-02 stability round3): LLM streaming 중 첫 문장
+        # boundary 검출 시 즉시 partial TTS task spawn + **partial text도 동시에 text_chunk SSE로 emit**.
+        # 후속 본문은 stream 종료 후 메타 태그 파싱 + 나머지 본문만 text_chunk로 emit.
+        # 효과: 화면 typewriter와 음성이 동기 시작 (이전엔 partial 음성이 text보다 14~21초 선행).
+        #
+        # H1 fix (TC-S02-02 진단 §A): refusal_retry_count == 0 조건을 제거.
+        # 라나 페르소나는 첫 200자에 반발 어휘 흘릴 빈도 높아 1-2턴에서 retry 발생 → 이전엔
+        # partial 영구 차단되어 직렬 동작 + 음성 14~21초 지연. retry 후에도 partial 작동
+        # 허용 (refusal 재감지 시 다시 cancel + retry 가능, max_retries=1 그대로).
+        #
         # partial→final 직렬 호출(final은 partial 완료 후 시작)로 GPT-SoVITS CPU 동시
         # 요청 안전성 risk 회피 + audio_fragment index 단조 증가 보장.
         # 메타 태그 파싱 시점은 §7.1 line 2101 그대로 stream 종료 후 유지.
@@ -468,6 +476,7 @@ class Orchestrator:
         partial_tts_task: Optional[asyncio.Task] = None
         partial_consumed_length = 0  # raw buffer에서 partial이 차지한 길이
         partial_pcm_chunks: list[bytes] = []  # partial이 누적한 PCM (합본 WAV 저장용)
+        partial_text_emitted = ""  # 옵션 3: partial로 이미 emit한 본문 텍스트 (cleaned)
         partial_sample_rate = 32000
 
         while True:
@@ -477,6 +486,7 @@ class Orchestrator:
             partial_tts_task = None
             partial_consumed_length = 0
             partial_pcm_chunks = []
+            partial_text_emitted = ""
             boundary_detected = False
 
             async for chunk_text in self._llm.stream_response(
@@ -507,6 +517,10 @@ class Orchestrator:
                             # 거부 max retry 시점에 partial이 떠있으면 cancel — 거부 응답 음성 누출 방지
                             if partial_tts_task is not None and not partial_tts_task.done():
                                 partial_tts_task.cancel()
+                                logger.info(
+                                    "partial cancelled due to refusal max retry %d (turn=%d)",
+                                    refusal_retry_count, new_turn_id,
+                                )
                             await emitter.emit_turn_paused(
                                 TurnPausedPayload(
                                     turn_id=new_turn_id,
@@ -519,20 +533,25 @@ class Orchestrator:
                         # retry 진입 직전에 partial cancel — 거부된 응답의 음성이 emit되지 않도록
                         if partial_tts_task is not None and not partial_tts_task.done():
                             partial_tts_task.cancel()
+                            logger.info(
+                                "partial cancelled due to refusal retry %d (turn=%d)",
+                                refusal_retry_count, new_turn_id,
+                            )
                         refusal_retry_count += 1
                         break  # retry: 내부 while 재진입
 
-                # 갈래 A: 첫 문장 boundary 검출 + partial TTS spawn (한 턴 1회)
-                if (
-                    not boundary_detected
-                    and refusal_retry_count == 0  # retry 중에는 partial 미발화
-                    and voice_mode != "off"
-                ):
+                # 갈래 A + 옵션 3: 첫 문장 boundary 검출 → partial TTS spawn + partial text_chunk emit
+                # H1 fix: refusal_retry_count == 0 조건 제거 — retry 후에도 partial 작동 허용
+                if not boundary_detected and voice_mode != "off":
                     detection = detect_first_sentence_boundary(full_response)
                     if detection is not None:
                         partial_text, consumed = detection
                         partial_consumed_length = consumed
                         boundary_detected = True
+                        logger.info(
+                            "partial TTS spawn (turn=%d retry=%d): partial_text len=%d consumed=%d",
+                            new_turn_id, refusal_retry_count, len(partial_text), consumed,
+                        )
                         partial_tts_task = asyncio.create_task(
                             self._synthesize_partial_audio(
                                 emitter=emitter,
@@ -541,6 +560,22 @@ class Orchestrator:
                                 pcm_accumulator=partial_pcm_chunks,
                             )
                         )
+                        # 옵션 3: partial_text를 즉시 text_chunk로 emit (typewriter 동기 시작)
+                        # detect_first_sentence_boundary는 partial_text를 이미 .strip()하므로
+                        # 그대로 라인 분할 후 송출. is_first_visible은 첫 chunk에만 true.
+                        partial_text_emitted = partial_text
+                        partial_chunks = self._split_text_for_streaming(partial_text)
+                        is_first = True
+                        for piece in partial_chunks:
+                            await emitter.emit_text_chunk(
+                                TextChunkPayload(
+                                    text=piece,
+                                    index=chunk_index,
+                                    is_first_visible=is_first,
+                                )
+                            )
+                            is_first = False
+                            chunk_index += 1
             else:
                 break  # for-else: 정상 완료 → while 탈출
 
@@ -553,18 +588,37 @@ class Orchestrator:
         # 본문에 그대로 남아 사용자 시각엔 환각으로 노출됐다(SceneRenderer가 placeholder
         # 위치 정보를 미사용하고 본문 상단 일괄 배치 정책을 따르기 때문).
         # → 본문 송출도 strip_all_meta_tags 결과로 통일해 [IMG] 노출 차단.
-        is_first_visible = True
-        text_chunks = self._split_text_for_streaming(cleaned_for_db)
-        for text_piece in text_chunks:
-            await emitter.emit_text_chunk(
-                TextChunkPayload(
-                    text=text_piece,
-                    index=chunk_index,
-                    is_first_visible=is_first_visible,
+        #
+        # 옵션 3 (TC-S02-02 stability round3): partial로 이미 emit한 영역은 중복 방지를
+        # 위해 skip하고 raw_suffix(partial 이후 본문)만 strip 후 emit. 단조 증가 index 보장.
+        # partial 미발화 (boundary 미검출 / voice_mode=off) 시엔 전체 cleaned_for_db 송출.
+        if partial_consumed_length > 0 and partial_text_emitted:
+            raw_suffix = full_response[partial_consumed_length:]
+            suffix_cleaned = strip_all_meta_tags(raw_suffix)
+            text_chunks = self._split_text_for_streaming(suffix_cleaned)
+            # is_first_visible은 partial 첫 chunk에 이미 true 사용됨 → 여기서는 항상 false
+            for text_piece in text_chunks:
+                await emitter.emit_text_chunk(
+                    TextChunkPayload(
+                        text=text_piece,
+                        index=chunk_index,
+                        is_first_visible=False,
+                    )
                 )
-            )
-            is_first_visible = False
-            chunk_index += 1
+                chunk_index += 1
+        else:
+            is_first_visible = True
+            text_chunks = self._split_text_for_streaming(cleaned_for_db)
+            for text_piece in text_chunks:
+                await emitter.emit_text_chunk(
+                    TextChunkPayload(
+                        text=text_piece,
+                        index=chunk_index,
+                        is_first_visible=is_first_visible,
+                    )
+                )
+                is_first_visible = False
+                chunk_index += 1
 
         # ── 8. ComfyUI 비동기 이미지 생성 ──
         image_tasks: list[asyncio.Task] = []
@@ -802,6 +856,7 @@ class Orchestrator:
         """
         wav_header_size = 44
         fragment_count = 0
+        partial_start = time.monotonic()
         try:
             async for fragment in self._tts.synthesize(text, voice_mode):
                 await emitter.emit_audio_fragment(
@@ -831,6 +886,10 @@ class Orchestrator:
                     fallback_applied="text_only",
                 )
             )
+        logger.info(
+            "partial TTS completed: fragments=%d duration=%.2fs",
+            fragment_count, time.monotonic() - partial_start,
+        )
         return fragment_count
 
     async def _finalize_tts_after_partial(
@@ -864,6 +923,10 @@ class Orchestrator:
                 logger.warning("partial tts task failed: %s", exc)
                 partial_fragment_count = 0
 
+        logger.info(
+            "final TTS spawn: text_len=%d index_offset=%d turn=%s",
+            len(final_text), partial_fragment_count, turn_id,
+        )
         final_pcm_chunks: list[bytes] = []
         try:
             async for fragment in self._tts.synthesize(
