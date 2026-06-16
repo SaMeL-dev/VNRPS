@@ -106,6 +106,8 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
   }, [isPlayRoute, settings.sessionId, settings.storyId, settings.userId, loadFromRelations]);
 
   // ---- GET /sessions ----
+  // 의존성: settings.userId만 (settings.sessionId 제거 — 세션 전환 시 불필요한 re-fetch 방지)
+  // 신규 세션 생성 후 refetch는 handleNewSession에서 명시적 fetchSessions() 직접 호출
   const fetchSessions = useCallback(() => {
     setLoading(true);
     fetch("/sessions?sort=last_played", {
@@ -124,7 +126,8 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
         setSessions([]);
       })
       .finally(() => setLoading(false));
-  }, [settings.userId, settings.sessionId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.userId]);
 
   useEffect(() => {
     fetchSessions();
@@ -154,9 +157,16 @@ export default function SessionSidebar({ onNewSession }: SessionSidebarProps) {
 
       const data = await res.json() as { session_id: string; story_id: string };
 
-      // 세션 전환 후 /play 이동
+      // 세션 전환 (localStorage 영속화 포함 — SettingsContext.setSession 내부에서 처리)
       setSession(data.story_id, data.session_id, settings.userId);
-      fetchSessions(); // 목록 갱신
+
+      // sessions_index.json 갱신 완료를 기다린 후 목록 refetch (증상 3 수정)
+      // POST /sessions 응답 직후 인덱스 갱신은 동기이므로 await 직후 바로 fetch 가능.
+      // 단 네트워크 왕복 및 파일 atomic write 마진으로 100ms 대기.
+      setTimeout(() => {
+        fetchSessions();
+      }, 100);
+
       await router.navigate({ to: "/play/$id", params: { id: data.story_id } });
     } catch (err) {
       console.error("[SessionSidebar] POST /sessions 네트워크 오류:", err);

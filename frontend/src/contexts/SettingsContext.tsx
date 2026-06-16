@@ -107,7 +107,49 @@ export interface SettingsContextValue {
   hydrated: boolean;
 }
 
+// ---- localStorage 키 (세션 식별자 영속화) ----
+
+const LS_SESSION_KEY = "vnrps.active_session";
+
+interface PersistedSession {
+  storyId: string;
+  sessionId: string;
+  userId: string;
+}
+
+function loadPersistedSession(): PersistedSession {
+  try {
+    const raw = localStorage.getItem(LS_SESSION_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedSession>;
+      if (parsed.storyId && parsed.sessionId && parsed.userId) {
+        return {
+          storyId: parsed.storyId,
+          sessionId: parsed.sessionId,
+          userId: parsed.userId,
+        };
+      }
+    }
+  } catch {
+    // JSON parse 실패 → 기본값 사용
+  }
+  return { storyId: "lana_default", sessionId: "default", userId: "local" };
+}
+
+function persistSession(storyId: string, sessionId: string, userId: string) {
+  try {
+    localStorage.setItem(
+      LS_SESSION_KEY,
+      JSON.stringify({ storyId, sessionId, userId })
+    );
+  } catch {
+    // localStorage quota 초과 등 — 무시 (기능에 치명적이지 않음)
+  }
+}
+
 // ---- 기본값 ----
+
+const _persisted = loadPersistedSession();
 
 const DEFAULT_SETTINGS: AppSettings = {
   voiceMode: "dialogue_only",
@@ -124,9 +166,9 @@ const DEFAULT_SETTINGS: AppSettings = {
     logTokenUsage: false,
     exposeMaxTokens: false,
   },
-  storyId: "lana_default",
-  sessionId: "default",
-  userId: "local",
+  storyId: _persisted.storyId,
+  sessionId: _persisted.sessionId,
+  userId: _persisted.userId,
 };
 
 // ---- API 응답 → AppSettings 매핑 ----
@@ -266,13 +308,29 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       if (delta.storyId !== undefined) next.storyId = delta.storyId;
       if (delta.sessionId !== undefined) next.sessionId = delta.sessionId;
       if (delta.userId !== undefined) next.userId = delta.userId;
+
+      // 세션 식별자 변경 시 localStorage 동기화 (F5 복원 보장)
+      const nextStoryId = delta.storyId ?? next.storyId;
+      const nextSessionId = delta.sessionId ?? next.sessionId;
+      const nextUserId = delta.userId ?? next.userId;
+      if (
+        delta.storyId !== undefined ||
+        delta.sessionId !== undefined ||
+        delta.userId !== undefined
+      ) {
+        persistSession(nextStoryId, nextSessionId, nextUserId);
+      }
+
       return next;
     });
   }, []);
 
   const setSession = useCallback(
     (storyId: string, sessionId: string, userId = "local") => {
+      // React state 갱신 (즉시 UI 반영)
       setSettings((prev) => ({ ...prev, storyId, sessionId, userId }));
+      // localStorage 영속화 (F5 새로고침 복원 — 증상 2 수정)
+      persistSession(storyId, sessionId, userId);
     },
     []
   );
