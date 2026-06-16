@@ -60,7 +60,7 @@ import { useRegenCandidates } from "../hooks/useRegenCandidates";
 import { useServiceHealth } from "../hooks/useServiceHealth";
 
 import SceneRenderer from "../components/SceneRenderer";
-import TextStreamer from "../components/TextStreamer";
+import TextStreamer, { formatNarration } from "../components/TextStreamer";
 import SuggestionsBar from "../components/SuggestionsBar";
 import TurnMenu from "../components/TurnMenu";
 import RegenCompareBar from "../components/RegenCompareBar";
@@ -1755,7 +1755,7 @@ function TurnBlock({ turn, audioPlaying, audioDuration, onReplay, onStop }: Turn
           className="bubble-card max-w-[78%] px-5 py-3"
           style={{ borderRadius: 22, background: "rgba(0,122,255,0.08)" }}
         >
-          <p className="text-[15px] leading-relaxed text-[#000000] whitespace-pre-wrap">{turn.text}</p>
+          <p className="text-[15px] leading-relaxed text-[#000000] whitespace-pre-wrap">{formatNarration(turn.text)}</p>
         </div>
       </div>
     );

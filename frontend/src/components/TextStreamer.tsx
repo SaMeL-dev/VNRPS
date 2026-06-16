@@ -23,7 +23,7 @@ const NARRATION_OPEN_RE = /\*([^*]+)$/;
  *   "안녕! *손을 흔들" → *이후 텍스트를 이탤릭+회색으로 미리 렌더링.
  * 이렇게 하면 typewriter 진행 중에도 나레이션 스타일이 즉시 반영됨.
  */
-function formatNarration(text: string): ReactNode {
+export function formatNarration(text: string): ReactNode {
   // 1) 완결된 패턴 분리
   const parts = text.split(NARRATION_RE);
   if (parts.length === 1) {
