@@ -198,7 +198,7 @@ export default function Play() {
   // 파일 기반 라우팅: Route.useParams()로 타입 안전하게 파라미터 접근 (UI_SPEC §4.2)
   const { id: storyId } = Route.useParams();
   const navigate = useNavigate();
-  const { settings, updateSettings, setSession } = useSettings();
+  const { settings, updateSettings, setSession, clearSession } = useSettings();
 
   // 트랜스크립트
   const [turns, setTurns] = useState<TurnEntry[]>([]);
@@ -868,6 +868,12 @@ export default function Play() {
             "X-Story-Id": storyId,
           },
         });
+        // 세션이 삭제됐거나 존재하지 않는 경우 polling 즉시 종료 (dead session 방지)
+        if (res.status === 404 || res.status === 410) {
+          stopped = true;
+          clearInterval(interval);
+          return;
+        }
         if (!res.ok) return;
         const hist: TurnsHistoryResponse = await res.json();
         const t0 = hist.turns.find((t) => t.turn_id === 0);
@@ -1546,8 +1552,14 @@ export default function Play() {
               "X-Story-Id": storyId,
             },
           })
-            .then(() => {
+            .then((res) => {
+              if (!res.ok) {
+                showToast("세션 삭제에 실패했습니다. 다시 시도해주세요.", 4000);
+                return;
+              }
               showToast("세션이 삭제됐습니다.", 2000);
+              // localStorage.vnrps.active_session 정리 → 죽은 세션 ID polling 차단
+              clearSession();
               setTimeout(() => void navigate({ to: "/" }), 1500);
             })
             .catch(() => {

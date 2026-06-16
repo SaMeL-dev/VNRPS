@@ -101,6 +101,11 @@ export interface SettingsContextValue {
   updateSettings: (patch: Partial<AppSettings>) => void;
   /** 세션 식별자 업데이트 (Play 화면 진입 시 호출) */
   setSession: (storyId: string, sessionId: string, userId?: string) => void;
+  /**
+   * 활성 세션 삭제 후 localStorage 정리 + state 초기화.
+   * DELETE /sessions 성공 시 호출하여 죽은 세션 ID polling 방지.
+   */
+  clearSession: () => void;
   /** GET /settings 로 초기 hydration */
   hydrate: () => Promise<void>;
   /** hydration 완료 여부 */
@@ -229,6 +234,7 @@ export const SettingsContext = createContext<SettingsContextValue>({
   patch: async () => {},
   updateSettings: () => {},
   setSession: () => {},
+  clearSession: () => {},
   hydrate: async () => {},
   hydrated: false,
 });
@@ -335,6 +341,28 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  /**
+   * clearSession — 활성 세션 DELETE 후 호출.
+   * localStorage의 vnrps.active_session 키를 제거하고 state를
+   * 기본값(lana_default / default / local)으로 초기화한다.
+   *
+   * 목적: 삭제된 session_id로 GET /scene/turns polling이 지속되는
+   * 무한 반복 버그 방지 (dead session polling 차단).
+   */
+  const clearSession = useCallback(() => {
+    try {
+      localStorage.removeItem(LS_SESSION_KEY);
+    } catch {
+      // localStorage 접근 실패 — 무시
+    }
+    setSettings((prev) => ({
+      ...prev,
+      storyId: "lana_default",
+      sessionId: "default",
+      userId: "local",
+    }));
+  }, []);
+
   // ---- GET /settings 초기 hydration (API_SPEC §5.10.1) ----
   const hydrate = useCallback(async () => {
     try {
@@ -362,7 +390,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   return (
     <SettingsContext.Provider
-      value={{ settings, patch, updateSettings, setSession, hydrate, hydrated }}
+      value={{ settings, patch, updateSettings, setSession, clearSession, hydrate, hydrated }}
     >
       {children}
     </SettingsContext.Provider>
