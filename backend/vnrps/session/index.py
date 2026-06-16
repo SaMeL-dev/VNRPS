@@ -25,8 +25,13 @@
         "parent_session_id": null | "<uuid>",
         "branched_from_turn_id": null | int,
       }
-    ]
+    ],
+    "broken_folders": ["<session_id>", ...]   # optional, QA round 6 추가
   }
+
+``broken_folders`` 는 디스크에는 세션 폴더가 있지만 ``session.db`` 에 sessions row가
+없는 폴더 목록. read_all의 drift 검사 시 비교 대상에서 제외하여 매 호출 rebuild
+무한 트리거를 막기 위한 캐시. 사용자가 폴더 정리 후 자동 갱신된다.
 
 설계 결정:
 - DB 스키마 변경 없음 (Forbidden 5 정합)
@@ -360,6 +365,44 @@ async def rebuild(
 
 
 # ──────────────────────────────────────────────
+# 디스크 폴더 스캔 — 인덱스/디스크 정합 확인 (drift 탐지)
+# ──────────────────────────────────────────────
+
+
+def _scan_disk_session_ids(
+    story_id: str,
+    user_id: str,
+    stories_root: Path = Path("stories"),
+) -> set[str]:
+    """`sessions/` 폴더 안의 세션 폴더 ID 집합. ``session.db`` 존재 폴더만."""
+    root = _sessions_root(story_id, user_id, stories_root)
+    if not root.exists():
+        return set()
+    result: set[str] = set()
+    for child in root.iterdir():
+        if not child.is_dir():
+            continue
+        if not (child / "session.db").exists():
+            continue
+        result.add(child.name)
+    return result
+
+
+def _index_drift(
+    indexed_sessions: list[dict],
+    disk_session_ids: set[str],
+) -> bool:
+    """인덱스 entry 집합과 디스크 폴더 집합의 불일치 여부.
+
+    True면 rebuild 필요. 다음 두 케이스를 잡는다.
+    - 디스크에 폴더가 있는데 인덱스에 entry 없음 (레거시 세션, 인덱스 누락 버그)
+    - 인덱스에 entry가 있는데 디스크 폴더 없음 (외부 수동 삭제)
+    """
+    indexed_ids = {row.get("session_id") for row in indexed_sessions if row.get("session_id")}
+    return indexed_ids != disk_session_ids
+
+
+# ──────────────────────────────────────────────
 # read_all — GET /sessions의 핵심 경로
 # ──────────────────────────────────────────────
 
@@ -372,9 +415,65 @@ async def read_all(
 ) -> list[dict]:
     """인덱스 파일 사용. 없거나 깨졌으면 자동 rebuild + save 후 반환.
 
+    추가 자기 치유 (QA round 6, 2026-06-16):
+    인덱스 파일이 존재하더라도 디스크 폴더 집합과 인덱스 entry 집합이 어긋나면
+    rebuild를 트리거한다. 이는 다음 두 시나리오를 모두 해소한다.
+    - 레거시 세션 (11-A 인덱스 도입 이전 생성)이 인덱스에 누락된 경우
+    - 외부 수동 삭제·복원으로 인덱스가 stale한 경우
+
+    rebuild는 디스크 listdir + 각 session.db SELECT 1회로 비용이 낮고,
+    drift가 없을 때는 트리거되지 않으므로 핫 패스 영향은 미미.
+
     반환은 sessions[] (정렬 없음 — 호출자가 정렬·제한 처리).
     """
     data = load(story_id, user_id, stories_root)
     if data is None:
         data = await rebuild(story_id, user_id, get_db_session_factory, stories_root)
-    return data.get("sessions") or []
+        return data.get("sessions") or []
+
+    # 정합 확인: 인덱스 entry 집합 vs 디스크 폴더 집합
+    # 단, 이전 rebuild에서 sessions row 없음으로 판정된 broken 폴더는 비교 대상에서 제외
+    # (매 호출 rebuild 무한 트리거 회피).
+    disk_ids = _scan_disk_session_ids(story_id, user_id, stories_root)
+    skipped: set[str] = set(data.get("broken_folders") or [])
+    effective_disk_ids = disk_ids - skipped
+
+    indexed = data.get("sessions") or []
+    if _index_drift(indexed, effective_disk_ids):
+        indexed_ids = {
+            row.get("session_id") for row in indexed if row.get("session_id")
+        }
+        missing_in_index = sorted(effective_disk_ids - indexed_ids)
+        stale_in_index = sorted(indexed_ids - effective_disk_ids)
+        logger.info(
+            "sessions_index drift 감지 — 자동 rebuild (story=%s user=%s indexed=%d disk=%d "
+            "missing=%s stale=%s)",
+            story_id,
+            user_id,
+            len(indexed),
+            len(effective_disk_ids),
+            missing_in_index,
+            stale_in_index,
+        )
+        data = await rebuild(story_id, user_id, get_db_session_factory, stories_root)
+        rebuilt_ids = {
+            row.get("session_id")
+            for row in (data.get("sessions") or [])
+            if row.get("session_id")
+        }
+        # rebuild 후에도 disk에 있지만 인덱스에 안 들어간 폴더 = sessions row가 없는 broken 폴더.
+        # 다음 호출에서 drift 무한 트리거를 막기 위해 인덱스에 broken_folders로 박아둔다.
+        broken_folders = sorted(disk_ids - rebuilt_ids)
+        if broken_folders:
+            logger.warning(
+                "sessions_index: sessions row가 없는 broken 세션 폴더 감지 — 수동 정리 권장 "
+                "(story=%s user=%s folders=%s)",
+                story_id,
+                user_id,
+                broken_folders,
+            )
+            data["broken_folders"] = broken_folders
+            save(story_id, user_id, data, stories_root)
+        return data.get("sessions") or []
+
+    return indexed
