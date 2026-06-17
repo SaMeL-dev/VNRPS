@@ -466,10 +466,17 @@ class RegenManager:
         working_context의 마지막 턴은 현재 재생성 대상이므로
         해당 턴의 assistant 응답을 messages에서 제외한다.
         user 역할로 마지막에 last_user_input이 오도록 보장한다.
+
+        QA 03/04 회차 회귀 수정: turn0(오프닝)은 `user_input=""`로 저장돼
+        Anthropic Messages API의 빈 content 거부(400)를 일으킨다.
+        orchestrator._build_messages와 동일하게 빈 user_input은
+        placeholder("(대화 시작)")로 대체해 두 경로 동작을 일치시킨다.
         """
         messages: list[dict] = []
         for i, turn in enumerate(working_context):
-            messages.append({"role": "user", "content": turn["user_input"]})
+            raw_user = (turn.get("user_input") or "").strip()
+            content = raw_user if raw_user else "(대화 시작)"
+            messages.append({"role": "user", "content": content})
             # 마지막 턴의 assistant 응답은 제외 (재생성 대상)
             if i < len(working_context) - 1:
                 messages.append(
@@ -477,7 +484,10 @@ class RegenManager:
                 )
         # working_context가 비어있으면 last_user_input을 직접 추가
         if not messages:
-            messages.append({"role": "user", "content": last_user_input})
+            raw_last = (last_user_input or "").strip()
+            messages.append(
+                {"role": "user", "content": raw_last if raw_last else "(대화 시작)"}
+            )
         return messages
 
     # ── 시스템 프롬프트 조립 ──
