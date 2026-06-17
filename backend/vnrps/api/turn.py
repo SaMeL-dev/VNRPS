@@ -54,12 +54,15 @@ async def post_turn_edit(
             settings, ctx.story_id, ctx.user_id, ctx.session_id
         )
 
+        # 백그라운드 재요약이 요청 범위 db 세션을 재사용하지 않도록
+        # 독립 세션 팩토리(=async_sessionmaker)를 주입한다 (TC-S10-03).
         memory_manager = svc.get_memory_manager(
             story_id=ctx.story_id,
             user_id=ctx.user_id,
             session_id=ctx.session_id,
             memory_repo=memory_repo,
             turns_repo=turns_repo,
+            session_factory=factory,
         )
 
         editor = TurnEditor(
@@ -164,12 +167,15 @@ async def post_turn_delete(
             settings, ctx.story_id, ctx.user_id, ctx.session_id
         )
 
+        # 백그라운드 재요약이 요청 범위 db 세션을 재사용하지 않도록
+        # 독립 세션 팩토리(=async_sessionmaker)를 주입한다 (TC-S10-03).
         memory_manager = svc.get_memory_manager(
             story_id=ctx.story_id,
             user_id=ctx.user_id,
             session_id=ctx.session_id,
             memory_repo=memory_repo,
             turns_repo=turns_repo,
+            session_factory=factory,
         )
 
         editor = TurnEditor(

@@ -108,11 +108,16 @@ class _AppServices:
         session_id: str,
         memory_repo=None,
         turns_repo=None,
+        session_factory=None,
     ) -> MemoryManager:
         """session-scoped MemoryManager 생성.
 
         EmbeddingService는 세션별 캐시에서 가져오고,
         memory_repo / turns_repo는 호출부에서 주입해야 함 (DB session 수명 일치).
+
+        session_factory(=async_sessionmaker): turn 편집/삭제 경로에서 백그라운드
+        재요약이 요청 범위 DB 세션을 재사용하지 않고 독립 세션을 열도록 주입.
+        기본 None (재요약 경로가 아닌 호출은 미주입).
         """
         embedding_service = self.get_embedding_service(story_id, user_id, session_id)
         settings = self.settings_manager.settings.memory
@@ -121,6 +126,7 @@ class _AppServices:
             turns_repo=turns_repo,
             embedding_service=embedding_service,
             settings=settings,
+            session_factory=session_factory,
         )
 
     async def get_db_session_factory(self, story_id: str, user_id: str, session_id: str):

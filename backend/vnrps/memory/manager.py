@@ -28,6 +28,8 @@ from vnrps.schemas.settings import MemoryConfig
 from vnrps.schemas.sse import MemoryUpdatedPayload
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
     from vnrps.sse.emitter import SSEEmitter
 
 logger = logging.getLogger(__name__)
@@ -53,12 +55,16 @@ class MemoryManager:
         embedding_service: Optional[EmbeddingService] = None,
         settings: Optional[MemoryConfig] = None,
         summary_service: Optional[SummaryService] = None,
+        session_factory: "async_sessionmaker[AsyncSession] | None" = None,
     ) -> None:
         self._memory_repo = memory_repo
         self._turns_repo = turns_repo
         self._embedding = embedding_service
         self._summary = summary_service or SummaryService()
         self._settings = settings or MemoryConfig()
+        # 백그라운드 재요약 태스크가 요청 범위 세션과 격리된 새 AsyncSession을 열기 위한 팩토리.
+        # None이면 백그라운드 재요약 skip (graceful degradation).
+        self._session_factory = session_factory
 
     # ────────────────────────────────────────────────────────────────
     # public: Orchestrator가 매 턴 호출 (S-02 step 4)
@@ -671,22 +677,62 @@ class MemoryManager:
     ) -> None:
         """백그라운드: short_term / long_term 재요약 실행.
 
+        ⚠ 세션 격리 (TC-S10-03 수정): on_turn_edit/on_turn_delete가 asyncio.create_task로
+        이 메서드를 띄우면, 호출한 HTTP 요청은 곧 종료되며 요청 범위(request-scoped)
+        DB 세션이 commit/closed 된다. 이때 self._memory_repo / self._turns_repo
+        (요청 세션 기반)를 재사용하면 'session is in prepared state' 에러로 재요약이
+        영영 안 된다. 따라서 백그라운드의 모든 DB 접근은 self._session_factory로
+        새로 연 독립 AsyncSession 기반 repo로 수행한다.
+
         각 entry_id에 대해:
           - short_term: 해당 씬의 turn 슬라이스 재조회 → Gemma 4 재요약 → SQLite 갱신
           - long_term: 동일 재요약 + ChromaDB embedding 재생성
         실패 시 에러 로그만 남기고 계속 진행 (비동기 백그라운드이므로 crash 방지).
         """
-        for entry_id in st_entry_ids:
-            await self._resummarize_short_term(session_id, entry_id, trigger)
+        if self._session_factory is None:
+            logger.warning(
+                "_run_resummary_for_entries: session_factory 미주입 — "
+                "백그라운드 재요약 skip (session=%s trigger=%s)",
+                session_id, trigger,
+            )
+            return
 
-        for entry_id in lt_entry_ids:
-            await self._resummarize_long_term(session_id, entry_id, trigger)
+        # 요청 세션과 격리된 새 세션 1개를 백그라운드 재요약 전체에 사용.
+        from vnrps.db.repositories.memory_repo import MemoryRepository
+        from vnrps.db.repositories.turns_repo import TurnsRepository
+
+        try:
+            async with self._session_factory() as bg_session:
+                bg_memory_repo = MemoryRepository(bg_session)
+                bg_turns_repo = TurnsRepository(bg_session)
+
+                for entry_id in st_entry_ids:
+                    await self._resummarize_short_term(
+                        session_id, entry_id, trigger,
+                        memory_repo=bg_memory_repo, turns_repo=bg_turns_repo,
+                    )
+
+                for entry_id in lt_entry_ids:
+                    await self._resummarize_long_term(
+                        session_id, entry_id, trigger,
+                        memory_repo=bg_memory_repo, turns_repo=bg_turns_repo,
+                    )
+
+                await bg_session.commit()
+        except Exception as exc:
+            logger.error(
+                "_run_resummary_for_entries 백그라운드 세션 실패 (session=%s): %s",
+                session_id, exc,
+            )
 
     async def _resummarize_short_term(
         self,
         session_id: str,
         entry_id: str,
         trigger: str = "turn_edit",
+        *,
+        memory_repo=None,
+        turns_repo=None,
     ) -> bool:
         """short_term 항목 재요약.
 
@@ -695,15 +741,22 @@ class MemoryManager:
         3. SummaryService.summarize_scene() 재호출
         4. memory_repo.edit()으로 short_term 갱신 (edited_by_user=False 유지)
 
+        Args:
+            memory_repo / turns_repo: 백그라운드 세션 기반 repo(세션 격리, TC-S10-03).
+                None이면 요청 범위 self._* 폴백(동기 경로 호환용).
+
         Returns:
             True: 성공, False: 실패
         """
-        if self._memory_repo is None or self._turns_repo is None:
+        memory_repo = memory_repo if memory_repo is not None else self._memory_repo
+        turns_repo = turns_repo if turns_repo is not None else self._turns_repo
+
+        if memory_repo is None or turns_repo is None:
             logger.warning("_resummarize_short_term: repo 미주입 (%s)", entry_id)
             return False
 
         try:
-            detail = await self._memory_repo.get_detail(
+            detail = await memory_repo.get_detail(
                 session_id=session_id,
                 tier="short_term",
                 entry_id=entry_id,
@@ -722,7 +775,7 @@ class MemoryManager:
             # 범위 내 턴 재조회 (turns_repo.get_working_context는 최근 N개이므로
             # 범위 내 개수만큼 요청 후 필터링)
             range_size = end_turn - start_turn + 1
-            all_recent = await self._turns_repo.get_working_context(session_id, end_turn)
+            all_recent = await turns_repo.get_working_context(session_id, end_turn)
             scene_turns = [
                 {"role": "user" if i % 2 == 0 else "assistant",
                  "content": t["user_input"] if i % 2 == 0 else t["assistant_response"],
@@ -746,7 +799,7 @@ class MemoryManager:
                 "characters": summary_result.get("characters", detail.get("characters", [])),
                 "time_of_day": summary_result.get("time_of_day", detail.get("time_of_day", "오후")),
             }
-            await self._memory_repo.edit(
+            await memory_repo.edit(
                 session_id=session_id,
                 tier="short_term",
                 entry_id=entry_id,
@@ -769,6 +822,9 @@ class MemoryManager:
         session_id: str,
         entry_id: str,
         trigger: str = "turn_edit",
+        *,
+        memory_repo=None,
+        turns_repo=None,
     ) -> bool:
         """long_term 항목 재요약 + ChromaDB embedding 재생성.
 
@@ -776,15 +832,22 @@ class MemoryManager:
         1. short_term 재요약과 동일한 흐름으로 long_term SQLite 갱신
         2. 추가로 ChromaDB update_entry 호출
 
+        Args:
+            memory_repo / turns_repo: 백그라운드 세션 기반 repo(세션 격리, TC-S10-03).
+                None이면 요청 범위 self._* 폴백(동기 경로 호환용).
+
         Returns:
             True: 성공, False: 실패
         """
-        if self._memory_repo is None or self._turns_repo is None:
+        memory_repo = memory_repo if memory_repo is not None else self._memory_repo
+        turns_repo = turns_repo if turns_repo is not None else self._turns_repo
+
+        if memory_repo is None or turns_repo is None:
             logger.warning("_resummarize_long_term: repo 미주입 (%s)", entry_id)
             return False
 
         try:
-            detail = await self._memory_repo.get_detail(
+            detail = await memory_repo.get_detail(
                 session_id=session_id,
                 tier="long_term",
                 entry_id=entry_id,
@@ -800,7 +863,7 @@ class MemoryManager:
 
             start_turn, end_turn = turn_range
 
-            all_recent = await self._turns_repo.get_working_context(session_id, end_turn)
+            all_recent = await turns_repo.get_working_context(session_id, end_turn)
             scene_turns = [
                 {"role": "user" if i % 2 == 0 else "assistant",
                  "content": t["user_input"] if i % 2 == 0 else t["assistant_response"],
@@ -829,7 +892,7 @@ class MemoryManager:
                 "characters": new_characters,
                 "time_of_day": new_time_of_day,
             }
-            await self._memory_repo.edit(
+            await memory_repo.edit(
                 session_id=session_id,
                 tier="long_term",
                 entry_id=entry_id,
