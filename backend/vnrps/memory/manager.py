@@ -42,6 +42,67 @@ SLOT_TYPE_DAILY_SUMMARY = "daily_summary"
 TURN_WINDOW_SIZE = 5
 
 
+def _rebuild_summary_envelope(
+    raw_summary,
+    *,
+    new_summary: str,
+    new_title: str,
+    new_characters: list,
+    fallback_day,
+    fallback_turn_range: list,
+) -> str:
+    """재요약 결과를 기존 summary JSON 엔벨로프에 병합해 직렬화한다.
+
+    INSERT 경로(_create_turn_window / _create_daily_summary)는 summary 컬럼에
+    slot_type·day·turn_id_range를 박은 JSON 엔벨로프를 저장한다(11-B 패턴,
+    Forbidden 5 회피). 재요약 시 Gemma 평문으로 컬럼을 덮으면 엔벨로프가 파괴되어
+    json_extract($.slot_type) 기반 슬롯 분류·트리거가 깨진다(TC-S10-03 회귀).
+
+    따라서 기존 엔벨로프를 파싱해 slot_type/day/turn_id_range 등 메타를 보존하고,
+    summary/title/characters만 재요약 결과로 교체한다.
+
+    - slot_type은 절대 하드코딩하지 않는다(turn_window·daily_summary 모두 통과 가능).
+    - 평문 슬롯(엔벨로프 아님) 또는 JSONDecodeError 시 컬럼값으로 메타를 보강한 새
+      엔벨로프를 구성한다(가능한 메타 손실 최소화).
+
+    Args:
+        raw_summary: 기존 summary 컬럼 원문(엔벨로프 JSON 문자열 또는 평문).
+        new_summary: 재요약된 평문 본문.
+        new_title: 새 title.
+        new_characters: 새 characters 리스트.
+        fallback_day: 엔벨로프 미보유 시 사용할 day(detail 컬럼값).
+        fallback_turn_range: 엔벨로프 미보유 시 사용할 [start, end](detail 컬럼값).
+
+    Returns:
+        json.dumps된 엔벨로프 문자열.
+    """
+    envelope: dict = {}
+    if isinstance(raw_summary, str):
+        try:
+            parsed = json.loads(raw_summary)
+            if isinstance(parsed, dict):
+                envelope = dict(parsed)
+        except json.JSONDecodeError:
+            envelope = {}
+    elif isinstance(raw_summary, dict):
+        envelope = dict(raw_summary)
+
+    # summary/title/characters는 재요약 결과로 교체
+    envelope["summary"] = new_summary
+    envelope["title"] = new_title
+    envelope["characters"] = new_characters
+
+    # 엔벨로프가 아니었던(평문) 슬롯 대비 메타 보강 — 이미 있으면 보존
+    if "day" not in envelope and fallback_day is not None:
+        envelope["day"] = fallback_day
+    if "turn_id_range" not in envelope and fallback_turn_range:
+        envelope["turn_id_range"] = list(fallback_turn_range)
+    # slot_type은 보존만 한다. 평문 슬롯이라 없으면 추정하지 않고 비워둔다
+    # (하드코딩 금지 — turn_window/daily_summary 오분류 방지).
+
+    return json.dumps(envelope, ensure_ascii=False)
+
+
 class MemoryManager:
     """메모리 4계층 조립기 + 갱신 핸들러.
 
@@ -792,12 +853,36 @@ class MemoryManager:
             # Gemma 4 재요약
             summary_result = await self._summary.summarize_scene(scene_turns)
 
+            new_title = summary_result.get("title", detail.get("title", ""))
+            new_summary = summary_result.get("summary", "")
+            new_characters = summary_result.get("characters", detail.get("characters", []))
+            # Gemma가 time_of_day를 명시적 null로 반환하는 회차 대비 None-가드.
+            # .get(k, default)는 키가 존재하면(값이 None이어도) default를 안 쓰므로
+            # NOT NULL 컬럼(short_term_memory.time_of_day) 위반→롤백 발생(TC-S10-03).
+            new_time_of_day = (
+                summary_result.get("time_of_day")
+                or detail.get("time_of_day")
+                or "오후"
+            )
+
+            # summary 컬럼은 INSERT 경로와 동일한 JSON 엔벨로프(slot_type/day/
+            # turn_id_range 박힘)다. 평문으로 덮으면 슬롯 분류가 깨지므로 엔벨로프를
+            # 보존하며 summary/title/characters만 교체한다(TC-S10-03 회귀 수정).
+            new_envelope = _rebuild_summary_envelope(
+                detail.get("summary"),
+                new_summary=new_summary,
+                new_title=new_title,
+                new_characters=new_characters,
+                fallback_day=detail.get("day"),
+                fallback_turn_range=turn_range,
+            )
+
             # short_term 갱신 (memory_repo.edit 인터페이스 사용)
             patch = {
-                "title": summary_result.get("title", detail.get("title", "")),
-                "summary": summary_result.get("summary", detail.get("summary", "")),
-                "characters": summary_result.get("characters", detail.get("characters", [])),
-                "time_of_day": summary_result.get("time_of_day", detail.get("time_of_day", "오후")),
+                "title": new_title,
+                "summary": new_envelope,
+                "characters": new_characters,
+                "time_of_day": new_time_of_day,
             }
             await memory_repo.edit(
                 session_id=session_id,
@@ -881,14 +966,33 @@ class MemoryManager:
             summary_result = await self._summary.summarize_scene(scene_turns)
 
             new_title = summary_result.get("title", detail.get("title", ""))
-            new_summary = summary_result.get("summary", detail.get("summary", ""))
+            new_summary = summary_result.get("summary", "")
             new_characters = summary_result.get("characters", detail.get("characters", []))
-            new_time_of_day = summary_result.get("time_of_day", detail.get("time_of_day", "오후"))
+            # Gemma null 반환 대비 None-가드 (NOT NULL 컬럼 위반 방지, TC-S10-03).
+            new_time_of_day = (
+                summary_result.get("time_of_day")
+                or detail.get("time_of_day")
+                or "오후"
+            )
+
+            # long_term summary 컬럼도 JSON 엔벨로프다:
+            #  - _create_daily_summary: slot_type="daily_summary" 엔벨로프 직행 INSERT
+            #  - _promote_oldest_if_needed: short_term 엔벨로프(slot_type="turn_window")
+            #    를 통째로 복사
+            # → short_term과 동일하게 엔벨로프 보존(평문 덮어쓰기 금지).
+            new_envelope = _rebuild_summary_envelope(
+                detail.get("summary"),
+                new_summary=new_summary,
+                new_title=new_title,
+                new_characters=new_characters,
+                fallback_day=detail.get("day"),
+                fallback_turn_range=turn_range,
+            )
 
             # long_term SQLite 갱신
             patch = {
                 "title": new_title,
-                "summary": new_summary,
+                "summary": new_envelope,
                 "characters": new_characters,
                 "time_of_day": new_time_of_day,
             }
@@ -900,6 +1004,7 @@ class MemoryManager:
             )
 
             # ChromaDB embedding 재생성 (Forbidden 6 규칙 유지: entry_id 변경 없음)
+            # summary 인자는 사람이 읽는 본문(평문)이 적절 — 엔벨로프 통째 금지.
             if self._embedding is not None:
                 metadata = {
                     "day": detail.get("day"),
@@ -1100,7 +1205,8 @@ class MemoryManager:
                 "title": title,
                 "summary": json.dumps(summary_json, ensure_ascii=False),
                 "day": day,
-                "time_of_day": summary_result.get("time_of_day", "오후"),
+                # Gemma null 반환 대비 None-가드 (NOT NULL 컬럼 위반 방지, TC-S10-03).
+                "time_of_day": summary_result.get("time_of_day") or "오후",
                 "characters": summary_result.get("characters", []),
                 "turn_id_start": start_turn,
                 "turn_id_end": end_turn,
