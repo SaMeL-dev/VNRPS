@@ -12,9 +12,10 @@
 - **유형**: `AUTO:API`
 - **전제**: 최소 1턴 완료(마지막 LLM 응답 존재)
 - **단계**: `curl -N POST /scene/turn/regenerate` → SSE 수신
-- **PASS 기준**: `regen_started` → (`text_chunk`×N, `scene_image`) → `suggestions` → `regen_completed`. **`audio_fragment` 미발생**(preserve_audio: false, 텍스트만)
-- **FAIL 신호**: regen 중 audio 발화 / regen_completed 미수신 / turn_complete로 오발송
-- **SoT 근거**: API_SPEC §5.13·§6, 체크리스트 S-08(audio 발화 X), CLAUDE.md §11.x
+- **PASS 기준**: `regen_started` → (`text_chunk`×N, `audio_fragment`×M, `scene_image`) → `suggestions` → `regen_completed`. **`audio_fragment` 발화 O**(voice_mode 설정대로 — regen은 텍스트·음성·이미지 모두 재생성). `preserve_audio: false`는 합본 WAV **디스크 영속화만** 안 함(휘발성), SSE 발화는 정상.
+- **FAIL 신호**: regen_completed 미수신 / turn_complete로 오발송 / (voice_mode=full인데) audio_fragment 누락
+- **SoT 근거**: API_SPEC §5.13.3(SSE 예시에 `audio_fragment` 명시 + voice_mode override)·§6, CLAUDE.md §11.x
+- **정정 이력**: 구 기대값("audio_fragment 미발생, 텍스트만")은 API_SPEC §5.13.3과 모순된 오기(근거로 댄 "체크리스트 S-08 audio 발화 X"도 SoT 비정합). 2026-06-17 QA 재측정에서 검출, SoT 정합으로 정정(regen도 TTS·이미지 재생성이 정석. preserve_audio=false는 영속화 정책이지 발화 억제 아님)
 
 ### TC-S08-02 — RegenCompareBar 활성 + 캐러셀
 
