@@ -68,13 +68,14 @@
 
 ## S-07 — suggestions 토글
 
-### TC-S07-01 — suggestions.enabled OFF → chip 숨김
+### TC-S07-01 — suggestions.enabled OFF → chip 숨김 + SSE 미송출
 
-- **유형**: `AUTO:UI`
-- **단계**: `PATCH /settings {suggestions:{enabled:false}}` → 다음 턴 → snapshot
-- **PASS 기준**: 추천답변 chip 숨김. 단 `[SUGGESTIONS]` 메타 태그 출력/파싱은 유지(SSE `suggestions` 이벤트는 송출)
-- **FAIL 신호**: OFF인데 chip 표시 / 메타 파싱 자체 중단
-- **SoT 근거**: SPEC §4.3 S-07, CLAUDE.md §11.3
+- **유형**: `AUTO:UI+API`
+- **단계**: `PATCH /settings {suggestions:{enabled:false}}` → 다음 턴 → snapshot + SSE 스트림 확인
+- **PASS 기준**: ① 추천답변 chip/헤더 숨김(SuggestionsBar hidden) ② OFF 턴 SSE 스트림에 `suggestions` 이벤트 **부재**(이중 안전망: 프롬프트 단계에서 `[SUGGESTIONS]` 출력 통제, 설사 LLM이 출력해도 백엔드가 `event: suggestions` 송출 안 함)
+- **FAIL 신호**: OFF인데 chip 표시 / OFF인데 `suggestions` SSE 이벤트 송출됨
+- **SoT 근거**: SPEC §4.3 S-07 흐름 4~5, API_SPEC §6.3.6(`suggestions_enabled: false`이면 본 이벤트 발화 X), CLAUDE.md §11.3
+- **정정 이력**: 구 기대값("SSE `suggestions` 이벤트는 송출")은 SPEC §4.3 S-07 step 5 + API_SPEC §6.3.6과 모순된 오기. 2026-06-17 QA 02회차에서 검출, SoT 정합으로 정정
 
 ### TC-S07-02 — click_auto_send ON → 즉시 전송
 
