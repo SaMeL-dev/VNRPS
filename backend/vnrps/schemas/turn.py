@@ -86,6 +86,7 @@ class TurnDeleteResponse(BaseModel):
     deleted_at: datetime
     memory_resummary: dict[str, Any]
     cleaned_images: int
+    cleaned_audio: int = 0
 
 
 # ── SceneState 관련 모델 ──

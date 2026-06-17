@@ -574,6 +574,14 @@ async def post_scene_turn_regenerate(
                 await db.commit()
 
         except Exception:
+            # QA 03/04 회차: regen 경로 except에 traceback 가시성 공백 해소.
+            # 메인 턴 핸들러와 동일하게 uvicorn stderr에 전체 traceback 출력.
+            logger.exception(
+                "process_regenerate internal error: session=%s story=%s user=%s",
+                ctx.session_id,
+                ctx.story_id,
+                ctx.user_id,
+            )
             await emitter.emit_error(
                 ErrorPayload(
                     stage="internal",

@@ -1,8 +1,8 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.15 (컴파일드 타워 — 게이지·단계 시스템 도입 + STATE_DELTA 메타 태그 신설 + gauge_changed SSE trigger + Reasoning 템플릿 + Relations/Goals 블록 게이지·단계 주입 명세)
-> **Last Updated:** 2026-06-03
+> **Version:** 0.2.16 (turn 삭제 시 scene_cache `.wav` 정리 + `cleaned_audio` 응답 필드 — QA phase1 03/04 회차 정합화)
+> **Last Updated:** 2026-06-17
 > **참조 문서:** `ARCHITECTURE.md`
 
 ---
@@ -1091,7 +1091,8 @@ Regenerate 후보 풀에서 사용자가 후보를 선택. 즉시 정착하는 �
     "affected_entry_ids": ["st_007", "lt_042"],
     "status": "scheduled"
   },
-  "cleaned_images": 1
+  "cleaned_images": 1,
+  "cleaned_audio": 1
 }
 ```
 
@@ -1106,7 +1107,8 @@ cascade 모드 응답 예:
     "affected_entry_ids": ["st_007", "st_008", "lt_042"],
     "status": "scheduled"
   },
-  "cleaned_images": 11
+  "cleaned_images": 11,
+  "cleaned_audio": 11
 }
 ```
 
@@ -1115,15 +1117,20 @@ cascade 모드 응답 예:
 **single 모드**
 - `turns` 테이블에서 해당 row만 DELETE
 - 영향받은 short_term/long_term 재요약 트리거
-- `scene_cache/{turn_id}.png` + 관련 regen 이미지 삭제
+- `scene_cache/{turn_id}.png` + 관련 regen 이미지(`{turn_id}_regen_*.png`) 삭제
+- `scene_cache/{turn_id}.wav` + 관련 regen 오디오(`{turn_id}_regen_*.wav`) 삭제 (v0.2.16 — 이전엔 png만 정리되고 TTS 합본 wav가 잔존하던 누락 보완)
 - 후속 턴 그대로 유지
 
 **cascade 모드**
 - `turns` 테이블에서 `turn_id >= N` 모든 row DELETE
 - 영향받은 short_term/long_term 재요약 (대량) 또는 직접 삭제 (해당 범위 전체가 요약 대상이면 삭제)
-- `scene_cache/`에서 해당 범위 이미지 모두 삭제
+- `scene_cache/`에서 해당 범위 이미지(`.png`) 및 오디오(`.wav`) 모두 삭제 (v0.2.16 — wav 포함)
 - ChromaDB에서 영향받은 entry embedding 삭제
 - `current_turn_id`를 N-1로 갱신
+
+**응답 필드 (v0.2.16)**
+- `cleaned_images`: 삭제된 이미지(png) 파일 수
+- `cleaned_audio`: 삭제된 오디오(wav) 파일 수 (신규). 기본값 0
 
 #### 5.16.5 turn_id=1 cascade 시
 
@@ -3549,3 +3556,4 @@ Branch 실패 케이스 (v0.2.0 신규):
 | 2026-05-23 | 0.2.12 | **11단계-B Claude Adapter 프롬프트 캐싱 적용**:<br>**§7.1 Claude Opus API**:<br>- `system` 파라미터가 단일 문자열 외에 content block 배열도 수용함을 명시<br>- 정적 prefix 마지막 블록에 `cache_control: {"type":"ephemeral","ttl":"1h"}` 부착 (1시간 TTL 캐시)<br>- Opus 4.7 최소 캐시 블록 크기 4096 tokens, 미만이면 silently ignored<br>- 비용 multiplier: cache write 2.00×, cache read 0.10×<br>- 캐시 무효화 케이스 4종 명시 (PERSONA.md 본문 수정, 정적 prefix 구성·순서 변경, 1시간 자리 비움)<br>**§8.1 시스템 프롬프트 조립 — 캐시 단위 분류 표 추가**:<br>- 정적 prefix: [1] NSFW + Hard Limits, [2] Persona + 출력 규칙, [3] Output Order<br>- 동적 suffix: [4] Relations/Goals, [5] Worldbuilding\*, [6] Long-term, [7] Short-term, [8] User Note, [9] Time Meta<br>- [5] Worldbuilding은 정적이지만 SoT 순서 위배 회피 위해 동적 suffix에 배치 (Phase 2 재검토 가능)<br>**§6.3.8 token_usage 페이로드 + §11.3 TokenUsagePayload pydantic**:<br>- `cache_read_tokens: int = 0` 신규 (캐시 적중분, multiplier 0.10×)<br>- `cache_creation_tokens: int = 0` 신규 (캐시 쓰기분, multiplier 2.00×)<br>- 기존 `breakdown` 필드 유지 (Forbidden 9 회피 — SSE 17종 외 신규 이벤트 추가 없음, 기존 페이로드 확장만)<br>- Gemini 호출 시 두 필드 모두 0 (Gemini는 명시적 캐시 API 미지원)<br>- §5.1.3 token_usage 예제 갱신<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그 신설 없음. 기존 페이로드 옵션 필드 2종 추가만. 코드 영역(`backend/vnrps/llm/claude_adapter.py`, `main_adapter.py`, `orchestrator.py`, `schemas/sse.py`) 동시 갱신. |
 | 2026-05-23 | 0.2.13 | **Output Order 동적 suffix 이동** (11-B 후속, 사용자 결정 옵션 B):<br>**§7.1 캐시 무효화 케이스 정리**:<br>- 구 4종 → 3종으로 축소 (PERSONA.md 본문 수정 / 정적 prefix 구성 변경 / 1시간 자리 비움)<br>- "image/suggestions 토글 변화" 케이스는 Output Order 동적 이동으로 해소<br>**§8.1 캐시 단위 분류 표 갱신**:<br>- 정적 prefix: [1] Persona 통합 블록만 (NSFW + Hard Limits + 라나 페르소나 + 메타 태그 가이드)<br>- 동적 suffix: [4] Relations/Goals → [5] Worldbuilding → [6] Long-term → [7] Short-term → [8] User Note → [9] Time Meta → **[10] Output Order** (응답 직전)<br>**§7.1 호출 예제 갱신**: system 배열에서 Output Order를 마지막으로 이동, cache_control 마커는 [1] Persona에 부착<br>**변경 사유**: 사용자 실사용 패턴 — image/suggestions 토글 변화 빈도가 매 턴 가능 (NSFW 진입 시 image OFF, 빠른 페이싱 시 image OFF, 추천답변 직접 타이핑 시 suggestions OFF 등). 토글 변화 시 캐시 무효화 회피 + UX 자유 보장.<br>**부가 효과**: LLM "방금 본 지시" 효과로 출력 형식 준수도 향상 가능 (Output Order가 응답 직전 노출).<br>**비기능 패치**: 코드 영역(`orchestrator.py` build_static/build_dynamic 시그니처 + Output Order 이동, `regen/manager.py` 호출부 동기, `claude_adapter.py` docstring 무효화 케이스 정리) 동시 갱신. 정적 prefix [1] Persona 통합 블록만으로 4096 tokens 초과 보장 (PERSONA.md 전문). |
 | 2026-06-03 | 0.2.14 | **QA 3차 라운드 정합화** (compliance-agent 자동 수정 2건 + 사용자 결정 1건):<br>**§5.11.4 + §7.4 캐시 경로 표기 오기 정정** (자동 수정):<br>- 구 `scene_cache/{session_id}/{turn_id}.png` → 신 `scene_cache/{turn_id}.png` (상위 경로 `…/sessions/{session_id}/`에 이미 session_id 포함 — 중첩 오기)<br>- ARCHITECTURE §5.1 폴더 트리 + API_SPEC §5.10.1·§5.18.5 표기와 정합<br>- §5.11.4에 regen 후보 경로(`scene_cache/{turn_id}_regen_{candidate_id}.png`) 추가 명시 (휘발성, 다음 턴 진입 시 폐기)<br>**§7.1 ENABLE_PROMPT_CACHING 운영 토글 명세 추가** (사용자 결정 옵션 A):<br>- `claude_adapter.py`의 모듈 상수 `ENABLE_PROMPT_CACHING`로 캐싱 활성/비활성 전환 가능<br>- Phase 1~2 기본값 `False` (정적 prefix 토큰 안정화 전 비용 부담 회피)<br>- `False`일 때 `attach_cache_control_to_last`는 마커 미부착·`_warn_if_cache_underflow` 미호출 — 일반 호출과 동일 비용<br>- 11-B 결정(캐싱 활성)을 Phase 1~2 한정 비활성으로 운영 토글화. 정적 prefix 4096 tokens 안정 도달 후 복귀<br>**비기능 패치**: 코드 영역 (`backend/vnrps/llm/claude_adapter.py` flag 도입, `orchestrator.py` 이미지 디스크 저장 + persona 로드 로그, `api/scene.py` GET /scene/image 라우터 신설, `memory/summary.py` Ollama `think` 필드 제거, `frontend/src/hooks/useAudioQueue.ts` Promise chain 직렬화, `frontend/src/routes/play.$id.tsx` 듣기 버튼 토글) 동시 갱신.<br>**참조 UI_SPEC 버전**: v0.1.3 → v0.1.4 (§6.5 AudioQueue 듣기/중지 토글 명세 갱신) |
+| 2026-06-17 | 0.2.16 | **QA phase1 03/04 회차 정합화** (3건):<br>**§5.16.3/.4 `POST /turn/delete` — scene_cache `.wav` 정리 추가**:<br>- 구현은 png(+regen png)만 삭제하고 TTS 합본 `{turn_id}.wav`가 잔존하던 누락 보완 (single·cascade 양쪽)<br>- 응답에 `cleaned_audio: int = 0` 필드 신규 (삭제된 wav 수). `TurnDeleteResponse` 동기 (`schemas/turn.py`)<br>- single/cascade 예제 JSON 갱신<br>**코드 회귀 수정 (SoT 표면 변화 없음, 동기 기록용)**:<br>- `regen/manager.py` `_build_messages_exclude_last_assistant` — turn0 빈 `user_input`을 `orchestrator._build_messages`와 동일 placeholder(`"(대화 시작)"`)로 대체. Anthropic Messages API 빈 content 400(INTERNAL_ERROR) 회귀 해소 (QA 5차 fix가 orchestrator에만 적용되고 regen에 누락된 회귀)<br>- `api/scene.py` regen `except`에 `logger.exception` 추가 (메인 턴 핸들러와 정합 — traceback 가시성)<br>- `memory/summary.py` Ollama `/api/chat` 2곳에 `options.num_gpu:0` 주입 — CLAUDE.md §11.4(Gemma CPU, GPU는 SDXL 전용) 코드 레벨 강제. 5종 동시 기동 시 SDXL과 GPU 경합으로 요약 타임아웃되던 환경 충돌 해소<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그 신설 없음. 응답 필드 1종(`cleaned_audio`) 추가만 (Forbidden 무관 — 신규 이벤트/테이블 아님). |

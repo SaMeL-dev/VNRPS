@@ -12,6 +12,10 @@ from typing import Any
 
 import httpx
 
+# Ollama 추론 CPU 강제 옵션 (CLAUDE.md §11.4 — GPU는 SDXL 전용, Gemma 요약은 CPU).
+# num_gpu=0 → 해당 추론을 GPU에 올리지 않고 CPU로 실행. ComfyUI SDXL과 GPU 경합 방지.
+_CPU_OPTIONS = {"num_gpu": 0}
+
 
 class SummaryService:
     """씬 요약 서비스. Ollama/Gemma 4 E4B를 통해 6하원칙 기반 JSON 요약 생성.
@@ -71,6 +75,7 @@ class SummaryService:
                     ],
                     "format": "json",
                     "stream": False,
+                    "options": _CPU_OPTIONS,
                 },
             )
             resp.raise_for_status()
@@ -114,6 +119,7 @@ class SummaryService:
                     ],
                     "format": "json",
                     "stream": False,
+                    "options": _CPU_OPTIONS,
                 },
             )
             resp.raise_for_status()

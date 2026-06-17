@@ -147,21 +147,22 @@ class TurnEditor:
         deleted_at = datetime.now(timezone.utc)
         deleted_turn_ids: list[int]
         cleaned_images = 0
+        cleaned_audio = 0
 
         if mode == "single":
             # 단일 턴 삭제 (§5.16.4 single)
             await self._turns.delete_single(session_id, turn_id)
             deleted_turn_ids = [turn_id]
 
-            # scene_cache 이미지 삭제
-            cleaned_images = self._delete_cache_images([turn_id])
+            # scene_cache 이미지 + 오디오 삭제
+            cleaned_images, cleaned_audio = self._delete_cache_images([turn_id])
 
         elif mode == "cascade":
             # cascade 삭제 (§5.16.4 cascade)
             deleted_turn_ids = await self._turns.delete_cascade(session_id, turn_id)
 
-            # scene_cache 이미지 삭제
-            cleaned_images = self._delete_cache_images(deleted_turn_ids)
+            # scene_cache 이미지 + 오디오 삭제
+            cleaned_images, cleaned_audio = self._delete_cache_images(deleted_turn_ids)
 
         else:
             raise ValueError(f"Unknown mode: {mode}")
@@ -188,23 +189,28 @@ class TurnEditor:
             "deleted_at": deleted_at,
             "memory_resummary": resummary_status.model_dump(),
             "cleaned_images": cleaned_images,
+            "cleaned_audio": cleaned_audio,
         }
 
     # ── 내부 헬퍼 ──
 
-    def _delete_cache_images(self, turn_ids: list[int]) -> int:
-        """scene_cache/{turn_id}.png + {turn_id}_regen_*.png 삭제.
+    def _delete_cache_images(self, turn_ids: list[int]) -> tuple[int, int]:
+        """scene_cache/{turn_id}.png/.wav + {turn_id}_regen_*.png/.wav 삭제.
 
-        반환: 실제 삭제된 파일 수.
+        QA 04 회차: 턴 삭제 후 TTS 합본 {tid}.wav가 잔존하던 누락 보완.
+        png(이미지)와 wav(오디오) 삭제 개수를 분리 카운트한다.
+
+        반환: (삭제된 이미지 수, 삭제된 오디오 수).
         """
-        deleted = 0
+        deleted_images = 0
+        deleted_audio = 0
         for tid in turn_ids:
             # 메인 이미지
             main_path = self._cache_dir / f"{tid}.png"
             if main_path.exists():
                 try:
                     main_path.unlink()
-                    deleted += 1
+                    deleted_images += 1
                 except OSError:
                     pass
 
@@ -212,8 +218,25 @@ class TurnEditor:
             for regen_path in self._cache_dir.glob(f"{tid}_regen_*.png"):
                 try:
                     regen_path.unlink()
-                    deleted += 1
+                    deleted_images += 1
                 except OSError:
                     pass
 
-        return deleted
+            # 메인 TTS 합본 오디오
+            audio_path = self._cache_dir / f"{tid}.wav"
+            if audio_path.exists():
+                try:
+                    audio_path.unlink()
+                    deleted_audio += 1
+                except OSError:
+                    pass
+
+            # regen 오디오 (preserve_audio:false 정책상 보통 없음 — 존재 시에만 제거)
+            for regen_audio in self._cache_dir.glob(f"{tid}_regen_*.wav"):
+                try:
+                    regen_audio.unlink()
+                    deleted_audio += 1
+                except OSError:
+                    pass
+
+        return deleted_images, deleted_audio

@@ -28,6 +28,8 @@ from vnrps.schemas.settings import MemoryConfig
 from vnrps.schemas.sse import MemoryUpdatedPayload
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
     from vnrps.sse.emitter import SSEEmitter
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,67 @@ SLOT_TYPE_DAILY_SUMMARY = "daily_summary"
 
 # 5턴 임계 (ARCHITECTURE §3.4.1 트리거 1)
 TURN_WINDOW_SIZE = 5
+
+
+def _rebuild_summary_envelope(
+    raw_summary,
+    *,
+    new_summary: str,
+    new_title: str,
+    new_characters: list,
+    fallback_day,
+    fallback_turn_range: list,
+) -> str:
+    """재요약 결과를 기존 summary JSON 엔벨로프에 병합해 직렬화한다.
+
+    INSERT 경로(_create_turn_window / _create_daily_summary)는 summary 컬럼에
+    slot_type·day·turn_id_range를 박은 JSON 엔벨로프를 저장한다(11-B 패턴,
+    Forbidden 5 회피). 재요약 시 Gemma 평문으로 컬럼을 덮으면 엔벨로프가 파괴되어
+    json_extract($.slot_type) 기반 슬롯 분류·트리거가 깨진다(TC-S10-03 회귀).
+
+    따라서 기존 엔벨로프를 파싱해 slot_type/day/turn_id_range 등 메타를 보존하고,
+    summary/title/characters만 재요약 결과로 교체한다.
+
+    - slot_type은 절대 하드코딩하지 않는다(turn_window·daily_summary 모두 통과 가능).
+    - 평문 슬롯(엔벨로프 아님) 또는 JSONDecodeError 시 컬럼값으로 메타를 보강한 새
+      엔벨로프를 구성한다(가능한 메타 손실 최소화).
+
+    Args:
+        raw_summary: 기존 summary 컬럼 원문(엔벨로프 JSON 문자열 또는 평문).
+        new_summary: 재요약된 평문 본문.
+        new_title: 새 title.
+        new_characters: 새 characters 리스트.
+        fallback_day: 엔벨로프 미보유 시 사용할 day(detail 컬럼값).
+        fallback_turn_range: 엔벨로프 미보유 시 사용할 [start, end](detail 컬럼값).
+
+    Returns:
+        json.dumps된 엔벨로프 문자열.
+    """
+    envelope: dict = {}
+    if isinstance(raw_summary, str):
+        try:
+            parsed = json.loads(raw_summary)
+            if isinstance(parsed, dict):
+                envelope = dict(parsed)
+        except json.JSONDecodeError:
+            envelope = {}
+    elif isinstance(raw_summary, dict):
+        envelope = dict(raw_summary)
+
+    # summary/title/characters는 재요약 결과로 교체
+    envelope["summary"] = new_summary
+    envelope["title"] = new_title
+    envelope["characters"] = new_characters
+
+    # 엔벨로프가 아니었던(평문) 슬롯 대비 메타 보강 — 이미 있으면 보존
+    if "day" not in envelope and fallback_day is not None:
+        envelope["day"] = fallback_day
+    if "turn_id_range" not in envelope and fallback_turn_range:
+        envelope["turn_id_range"] = list(fallback_turn_range)
+    # slot_type은 보존만 한다. 평문 슬롯이라 없으면 추정하지 않고 비워둔다
+    # (하드코딩 금지 — turn_window/daily_summary 오분류 방지).
+
+    return json.dumps(envelope, ensure_ascii=False)
 
 
 class MemoryManager:
@@ -53,12 +116,16 @@ class MemoryManager:
         embedding_service: Optional[EmbeddingService] = None,
         settings: Optional[MemoryConfig] = None,
         summary_service: Optional[SummaryService] = None,
+        session_factory: "async_sessionmaker[AsyncSession] | None" = None,
     ) -> None:
         self._memory_repo = memory_repo
         self._turns_repo = turns_repo
         self._embedding = embedding_service
         self._summary = summary_service or SummaryService()
         self._settings = settings or MemoryConfig()
+        # 백그라운드 재요약 태스크가 요청 범위 세션과 격리된 새 AsyncSession을 열기 위한 팩토리.
+        # None이면 백그라운드 재요약 skip (graceful degradation).
+        self._session_factory = session_factory
 
     # ────────────────────────────────────────────────────────────────
     # public: Orchestrator가 매 턴 호출 (S-02 step 4)
@@ -671,22 +738,62 @@ class MemoryManager:
     ) -> None:
         """백그라운드: short_term / long_term 재요약 실행.
 
+        ⚠ 세션 격리 (TC-S10-03 수정): on_turn_edit/on_turn_delete가 asyncio.create_task로
+        이 메서드를 띄우면, 호출한 HTTP 요청은 곧 종료되며 요청 범위(request-scoped)
+        DB 세션이 commit/closed 된다. 이때 self._memory_repo / self._turns_repo
+        (요청 세션 기반)를 재사용하면 'session is in prepared state' 에러로 재요약이
+        영영 안 된다. 따라서 백그라운드의 모든 DB 접근은 self._session_factory로
+        새로 연 독립 AsyncSession 기반 repo로 수행한다.
+
         각 entry_id에 대해:
           - short_term: 해당 씬의 turn 슬라이스 재조회 → Gemma 4 재요약 → SQLite 갱신
           - long_term: 동일 재요약 + ChromaDB embedding 재생성
         실패 시 에러 로그만 남기고 계속 진행 (비동기 백그라운드이므로 crash 방지).
         """
-        for entry_id in st_entry_ids:
-            await self._resummarize_short_term(session_id, entry_id, trigger)
+        if self._session_factory is None:
+            logger.warning(
+                "_run_resummary_for_entries: session_factory 미주입 — "
+                "백그라운드 재요약 skip (session=%s trigger=%s)",
+                session_id, trigger,
+            )
+            return
 
-        for entry_id in lt_entry_ids:
-            await self._resummarize_long_term(session_id, entry_id, trigger)
+        # 요청 세션과 격리된 새 세션 1개를 백그라운드 재요약 전체에 사용.
+        from vnrps.db.repositories.memory_repo import MemoryRepository
+        from vnrps.db.repositories.turns_repo import TurnsRepository
+
+        try:
+            async with self._session_factory() as bg_session:
+                bg_memory_repo = MemoryRepository(bg_session)
+                bg_turns_repo = TurnsRepository(bg_session)
+
+                for entry_id in st_entry_ids:
+                    await self._resummarize_short_term(
+                        session_id, entry_id, trigger,
+                        memory_repo=bg_memory_repo, turns_repo=bg_turns_repo,
+                    )
+
+                for entry_id in lt_entry_ids:
+                    await self._resummarize_long_term(
+                        session_id, entry_id, trigger,
+                        memory_repo=bg_memory_repo, turns_repo=bg_turns_repo,
+                    )
+
+                await bg_session.commit()
+        except Exception as exc:
+            logger.error(
+                "_run_resummary_for_entries 백그라운드 세션 실패 (session=%s): %s",
+                session_id, exc,
+            )
 
     async def _resummarize_short_term(
         self,
         session_id: str,
         entry_id: str,
         trigger: str = "turn_edit",
+        *,
+        memory_repo=None,
+        turns_repo=None,
     ) -> bool:
         """short_term 항목 재요약.
 
@@ -695,15 +802,22 @@ class MemoryManager:
         3. SummaryService.summarize_scene() 재호출
         4. memory_repo.edit()으로 short_term 갱신 (edited_by_user=False 유지)
 
+        Args:
+            memory_repo / turns_repo: 백그라운드 세션 기반 repo(세션 격리, TC-S10-03).
+                None이면 요청 범위 self._* 폴백(동기 경로 호환용).
+
         Returns:
             True: 성공, False: 실패
         """
-        if self._memory_repo is None or self._turns_repo is None:
+        memory_repo = memory_repo if memory_repo is not None else self._memory_repo
+        turns_repo = turns_repo if turns_repo is not None else self._turns_repo
+
+        if memory_repo is None or turns_repo is None:
             logger.warning("_resummarize_short_term: repo 미주입 (%s)", entry_id)
             return False
 
         try:
-            detail = await self._memory_repo.get_detail(
+            detail = await memory_repo.get_detail(
                 session_id=session_id,
                 tier="short_term",
                 entry_id=entry_id,
@@ -722,7 +836,7 @@ class MemoryManager:
             # 범위 내 턴 재조회 (turns_repo.get_working_context는 최근 N개이므로
             # 범위 내 개수만큼 요청 후 필터링)
             range_size = end_turn - start_turn + 1
-            all_recent = await self._turns_repo.get_working_context(session_id, end_turn)
+            all_recent = await turns_repo.get_working_context(session_id, end_turn)
             scene_turns = [
                 {"role": "user" if i % 2 == 0 else "assistant",
                  "content": t["user_input"] if i % 2 == 0 else t["assistant_response"],
@@ -739,14 +853,38 @@ class MemoryManager:
             # Gemma 4 재요약
             summary_result = await self._summary.summarize_scene(scene_turns)
 
+            new_title = summary_result.get("title", detail.get("title", ""))
+            new_summary = summary_result.get("summary", "")
+            new_characters = summary_result.get("characters", detail.get("characters", []))
+            # Gemma가 time_of_day를 명시적 null로 반환하는 회차 대비 None-가드.
+            # .get(k, default)는 키가 존재하면(값이 None이어도) default를 안 쓰므로
+            # NOT NULL 컬럼(short_term_memory.time_of_day) 위반→롤백 발생(TC-S10-03).
+            new_time_of_day = (
+                summary_result.get("time_of_day")
+                or detail.get("time_of_day")
+                or "오후"
+            )
+
+            # summary 컬럼은 INSERT 경로와 동일한 JSON 엔벨로프(slot_type/day/
+            # turn_id_range 박힘)다. 평문으로 덮으면 슬롯 분류가 깨지므로 엔벨로프를
+            # 보존하며 summary/title/characters만 교체한다(TC-S10-03 회귀 수정).
+            new_envelope = _rebuild_summary_envelope(
+                detail.get("summary"),
+                new_summary=new_summary,
+                new_title=new_title,
+                new_characters=new_characters,
+                fallback_day=detail.get("day"),
+                fallback_turn_range=turn_range,
+            )
+
             # short_term 갱신 (memory_repo.edit 인터페이스 사용)
             patch = {
-                "title": summary_result.get("title", detail.get("title", "")),
-                "summary": summary_result.get("summary", detail.get("summary", "")),
-                "characters": summary_result.get("characters", detail.get("characters", [])),
-                "time_of_day": summary_result.get("time_of_day", detail.get("time_of_day", "오후")),
+                "title": new_title,
+                "summary": new_envelope,
+                "characters": new_characters,
+                "time_of_day": new_time_of_day,
             }
-            await self._memory_repo.edit(
+            await memory_repo.edit(
                 session_id=session_id,
                 tier="short_term",
                 entry_id=entry_id,
@@ -769,6 +907,9 @@ class MemoryManager:
         session_id: str,
         entry_id: str,
         trigger: str = "turn_edit",
+        *,
+        memory_repo=None,
+        turns_repo=None,
     ) -> bool:
         """long_term 항목 재요약 + ChromaDB embedding 재생성.
 
@@ -776,15 +917,22 @@ class MemoryManager:
         1. short_term 재요약과 동일한 흐름으로 long_term SQLite 갱신
         2. 추가로 ChromaDB update_entry 호출
 
+        Args:
+            memory_repo / turns_repo: 백그라운드 세션 기반 repo(세션 격리, TC-S10-03).
+                None이면 요청 범위 self._* 폴백(동기 경로 호환용).
+
         Returns:
             True: 성공, False: 실패
         """
-        if self._memory_repo is None or self._turns_repo is None:
+        memory_repo = memory_repo if memory_repo is not None else self._memory_repo
+        turns_repo = turns_repo if turns_repo is not None else self._turns_repo
+
+        if memory_repo is None or turns_repo is None:
             logger.warning("_resummarize_long_term: repo 미주입 (%s)", entry_id)
             return False
 
         try:
-            detail = await self._memory_repo.get_detail(
+            detail = await memory_repo.get_detail(
                 session_id=session_id,
                 tier="long_term",
                 entry_id=entry_id,
@@ -800,7 +948,7 @@ class MemoryManager:
 
             start_turn, end_turn = turn_range
 
-            all_recent = await self._turns_repo.get_working_context(session_id, end_turn)
+            all_recent = await turns_repo.get_working_context(session_id, end_turn)
             scene_turns = [
                 {"role": "user" if i % 2 == 0 else "assistant",
                  "content": t["user_input"] if i % 2 == 0 else t["assistant_response"],
@@ -818,18 +966,37 @@ class MemoryManager:
             summary_result = await self._summary.summarize_scene(scene_turns)
 
             new_title = summary_result.get("title", detail.get("title", ""))
-            new_summary = summary_result.get("summary", detail.get("summary", ""))
+            new_summary = summary_result.get("summary", "")
             new_characters = summary_result.get("characters", detail.get("characters", []))
-            new_time_of_day = summary_result.get("time_of_day", detail.get("time_of_day", "오후"))
+            # Gemma null 반환 대비 None-가드 (NOT NULL 컬럼 위반 방지, TC-S10-03).
+            new_time_of_day = (
+                summary_result.get("time_of_day")
+                or detail.get("time_of_day")
+                or "오후"
+            )
+
+            # long_term summary 컬럼도 JSON 엔벨로프다:
+            #  - _create_daily_summary: slot_type="daily_summary" 엔벨로프 직행 INSERT
+            #  - _promote_oldest_if_needed: short_term 엔벨로프(slot_type="turn_window")
+            #    를 통째로 복사
+            # → short_term과 동일하게 엔벨로프 보존(평문 덮어쓰기 금지).
+            new_envelope = _rebuild_summary_envelope(
+                detail.get("summary"),
+                new_summary=new_summary,
+                new_title=new_title,
+                new_characters=new_characters,
+                fallback_day=detail.get("day"),
+                fallback_turn_range=turn_range,
+            )
 
             # long_term SQLite 갱신
             patch = {
                 "title": new_title,
-                "summary": new_summary,
+                "summary": new_envelope,
                 "characters": new_characters,
                 "time_of_day": new_time_of_day,
             }
-            await self._memory_repo.edit(
+            await memory_repo.edit(
                 session_id=session_id,
                 tier="long_term",
                 entry_id=entry_id,
@@ -837,6 +1004,7 @@ class MemoryManager:
             )
 
             # ChromaDB embedding 재생성 (Forbidden 6 규칙 유지: entry_id 변경 없음)
+            # summary 인자는 사람이 읽는 본문(평문)이 적절 — 엔벨로프 통째 금지.
             if self._embedding is not None:
                 metadata = {
                     "day": detail.get("day"),
@@ -1037,7 +1205,8 @@ class MemoryManager:
                 "title": title,
                 "summary": json.dumps(summary_json, ensure_ascii=False),
                 "day": day,
-                "time_of_day": summary_result.get("time_of_day", "오후"),
+                # Gemma null 반환 대비 None-가드 (NOT NULL 컬럼 위반 방지, TC-S10-03).
+                "time_of_day": summary_result.get("time_of_day") or "오후",
                 "characters": summary_result.get("characters", []),
                 "turn_id_start": start_turn,
                 "turn_id_end": end_turn,
