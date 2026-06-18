@@ -26,6 +26,7 @@ gradle-app.setting
 # 로컬 에이전트 설정
 .claude
 CLAUDE.md
+GEMINI.md
 
 # 페르소나·스토리 콘텐츠
 stories/
