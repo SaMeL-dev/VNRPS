@@ -1,8 +1,8 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.16 (turn 삭제 시 scene_cache `.wav` 정리 + `cleaned_audio` 응답 필드 — QA phase1 03/04 회차 정합화)
-> **Last Updated:** 2026-06-17
+> **Version:** 0.2.17 (token_usage_log 영속화 갭 정합화 — §11.6 `TokenUsageRepository` 신설 + orchestrator 배선, QA phase1 05~11 사전검증 검출)
+> **Last Updated:** 2026-06-18
 > **참조 문서:** `ARCHITECTURE.md`
 
 ---
@@ -3435,6 +3435,23 @@ class RegenRepository:
         ...
     
     async def has_active_candidates(self, turn_id: int) -> bool: ...
+
+
+class TokenUsageRepository:
+    async def add(self, turn_id: int, model: str, input_tokens: int,
+                  output_tokens: int, cost_usd: str,
+                  candidate_id: Optional[int] = None,
+                  cache_read_tokens: int = 0,
+                  cache_creation_tokens: int = 0) -> int:
+        """debug 모드 토큰 사용 로그 1건 INSERT (반환 row id). v0.2.17 신규 —
+        §11.5 ORM은 정의돼 있었으나 영속화 호출이 미구현이던 갭 정합화 (QA phase1 사전검증 검출).
+        cache_read_tokens / cache_creation_tokens는 token_usage_log에 직접 컬럼이 없어
+        breakdown_json에 JSON 직렬화 저장 (SSE token_usage §6.3.8 키명과 동일). Forbidden 5 회피(스키마 불변)."""
+        ...
+
+    async def list_by_turn(self, turn_id: int) -> list[dict]:
+        """turn_id별 토큰 로그 조회. breakdown_json 역직렬화해 캐시 토큰을 평면 키로 노출."""
+        ...
 ```
 
 ### 11.7 SQLite 마이그레이션 (v0.2.0 신규)
@@ -3557,3 +3574,4 @@ Branch 실패 케이스 (v0.2.0 신규):
 | 2026-05-23 | 0.2.13 | **Output Order 동적 suffix 이동** (11-B 후속, 사용자 결정 옵션 B):<br>**§7.1 캐시 무효화 케이스 정리**:<br>- 구 4종 → 3종으로 축소 (PERSONA.md 본문 수정 / 정적 prefix 구성 변경 / 1시간 자리 비움)<br>- "image/suggestions 토글 변화" 케이스는 Output Order 동적 이동으로 해소<br>**§8.1 캐시 단위 분류 표 갱신**:<br>- 정적 prefix: [1] Persona 통합 블록만 (NSFW + Hard Limits + 라나 페르소나 + 메타 태그 가이드)<br>- 동적 suffix: [4] Relations/Goals → [5] Worldbuilding → [6] Long-term → [7] Short-term → [8] User Note → [9] Time Meta → **[10] Output Order** (응답 직전)<br>**§7.1 호출 예제 갱신**: system 배열에서 Output Order를 마지막으로 이동, cache_control 마커는 [1] Persona에 부착<br>**변경 사유**: 사용자 실사용 패턴 — image/suggestions 토글 변화 빈도가 매 턴 가능 (NSFW 진입 시 image OFF, 빠른 페이싱 시 image OFF, 추천답변 직접 타이핑 시 suggestions OFF 등). 토글 변화 시 캐시 무효화 회피 + UX 자유 보장.<br>**부가 효과**: LLM "방금 본 지시" 효과로 출력 형식 준수도 향상 가능 (Output Order가 응답 직전 노출).<br>**비기능 패치**: 코드 영역(`orchestrator.py` build_static/build_dynamic 시그니처 + Output Order 이동, `regen/manager.py` 호출부 동기, `claude_adapter.py` docstring 무효화 케이스 정리) 동시 갱신. 정적 prefix [1] Persona 통합 블록만으로 4096 tokens 초과 보장 (PERSONA.md 전문). |
 | 2026-06-03 | 0.2.14 | **QA 3차 라운드 정합화** (compliance-agent 자동 수정 2건 + 사용자 결정 1건):<br>**§5.11.4 + §7.4 캐시 경로 표기 오기 정정** (자동 수정):<br>- 구 `scene_cache/{session_id}/{turn_id}.png` → 신 `scene_cache/{turn_id}.png` (상위 경로 `…/sessions/{session_id}/`에 이미 session_id 포함 — 중첩 오기)<br>- ARCHITECTURE §5.1 폴더 트리 + API_SPEC §5.10.1·§5.18.5 표기와 정합<br>- §5.11.4에 regen 후보 경로(`scene_cache/{turn_id}_regen_{candidate_id}.png`) 추가 명시 (휘발성, 다음 턴 진입 시 폐기)<br>**§7.1 ENABLE_PROMPT_CACHING 운영 토글 명세 추가** (사용자 결정 옵션 A):<br>- `claude_adapter.py`의 모듈 상수 `ENABLE_PROMPT_CACHING`로 캐싱 활성/비활성 전환 가능<br>- Phase 1~2 기본값 `False` (정적 prefix 토큰 안정화 전 비용 부담 회피)<br>- `False`일 때 `attach_cache_control_to_last`는 마커 미부착·`_warn_if_cache_underflow` 미호출 — 일반 호출과 동일 비용<br>- 11-B 결정(캐싱 활성)을 Phase 1~2 한정 비활성으로 운영 토글화. 정적 prefix 4096 tokens 안정 도달 후 복귀<br>**비기능 패치**: 코드 영역 (`backend/vnrps/llm/claude_adapter.py` flag 도입, `orchestrator.py` 이미지 디스크 저장 + persona 로드 로그, `api/scene.py` GET /scene/image 라우터 신설, `memory/summary.py` Ollama `think` 필드 제거, `frontend/src/hooks/useAudioQueue.ts` Promise chain 직렬화, `frontend/src/routes/play.$id.tsx` 듣기 버튼 토글) 동시 갱신.<br>**참조 UI_SPEC 버전**: v0.1.3 → v0.1.4 (§6.5 AudioQueue 듣기/중지 토글 명세 갱신) |
 | 2026-06-17 | 0.2.16 | **QA phase1 03/04 회차 정합화** (3건):<br>**§5.16.3/.4 `POST /turn/delete` — scene_cache `.wav` 정리 추가**:<br>- 구현은 png(+regen png)만 삭제하고 TTS 합본 `{turn_id}.wav`가 잔존하던 누락 보완 (single·cascade 양쪽)<br>- 응답에 `cleaned_audio: int = 0` 필드 신규 (삭제된 wav 수). `TurnDeleteResponse` 동기 (`schemas/turn.py`)<br>- single/cascade 예제 JSON 갱신<br>**코드 회귀 수정 (SoT 표면 변화 없음, 동기 기록용)**:<br>- `regen/manager.py` `_build_messages_exclude_last_assistant` — turn0 빈 `user_input`을 `orchestrator._build_messages`와 동일 placeholder(`"(대화 시작)"`)로 대체. Anthropic Messages API 빈 content 400(INTERNAL_ERROR) 회귀 해소 (QA 5차 fix가 orchestrator에만 적용되고 regen에 누락된 회귀)<br>- `api/scene.py` regen `except`에 `logger.exception` 추가 (메인 턴 핸들러와 정합 — traceback 가시성)<br>- `memory/summary.py` Ollama `/api/chat` 2곳에 `options.num_gpu:0` 주입 — CLAUDE.md §11.4(Gemma CPU, GPU는 SDXL 전용) 코드 레벨 강제. 5종 동시 기동 시 SDXL과 GPU 경합으로 요약 타임아웃되던 환경 충돌 해소<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그 신설 없음. 응답 필드 1종(`cleaned_audio`) 추가만 (Forbidden 무관 — 신규 이벤트/테이블 아님). |
+| 2026-06-18 | 0.2.17 | **token_usage_log 영속화 갭 정합화** (QA phase1 05~11 사전검증 검출, 사용자 (b) 갭 판단):<br>**배경**: `token_usage_log` 테이블이 §11.5 ORM에 정의돼 있었으나 backend 코드 어디에서도 INSERT하지 않던 미구현 갭. 토큰 사용량이 debug 모드 SSE `token_usage`로만 전달되고 DB에 영속화되지 않음.<br>**§11.6 `TokenUsageRepository` 신설**:<br>- `add(turn_id, model, input_tokens, output_tokens, cost_usd: str, candidate_id=None, cache_read_tokens=0, cache_creation_tokens=0) -> int`<br>- `list_by_turn(turn_id) -> list[dict]`<br>- 캐시 토큰(`cache_read_tokens`/`cache_creation_tokens`)은 직접 컬럼 부재로 `breakdown_json`에 JSON 직렬화 저장 (SSE §6.3.8 키명 동일). 스키마 변경 0건(Forbidden 5 회피)<br>**코드 배선 (SoT 표면 변화 없음, 동기 기록용)**:<br>- `db/repositories/token_usage_repo.py` 신규 + `repositories/__init__.py` export<br>- `orchestrator.py` step 13 (debug 게이트) — SSE emit과 동일 값으로 `TokenUsageRepository.add(...)` 호출 추가. `candidate_id=None`(메인 턴), `cost_usd="0.0"`<br>- `api/scene.py` `_run_turn` — 단일 `db` AsyncSession 공유로 repo 주입 + 기존 commit이 영속화<br>- regen 경로는 token_usage SSE 자체를 송출하지 않아 미추가 (별도 갭, 추후 결정 영역)<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그 신설 없음. 기존 테이블에 INSERT 경로만 추가 (Forbidden 무관). |
