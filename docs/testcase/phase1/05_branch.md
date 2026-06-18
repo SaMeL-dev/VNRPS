@@ -32,8 +32,8 @@
 ### TC-S13-04 — 부모 세션 보존 + parent_session_id
 
 - **유형**: `AUTO:DB`
-- **단계**: 부모 세션 그대로 존재 확인 + (부모 삭제 시 새 세션 parent_session_id NULL 처리)
-- **PASS 기준**: 부모 보존, 부모 삭제해도 새 세션 잔존
+- **단계**: 부모 세션 그대로 존재 확인 + (부모 삭제 시에도 자식 세션 `parent_session_id` 그대로 유지 — KEEP)
+- **PASS 기준**: 부모 보존, 부모 삭제해도 자식 세션 잔존 + `parent_session_id` 값 KEEP(NULL화 안 함)
 - **SoT 근거**: 체크리스트 S-13, 메모리 11-A(parent_session_id KEEP)
 
 ### TC-S13-05 — 분기 진행 중 입력 차단

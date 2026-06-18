@@ -27,7 +27,7 @@
 ### TC-S15-03 — Gemini 전환 + scope=scene
 
 - **유형**: `AUTO:API`
-- **단계**: `POST /llm/switch {provider:"gemini", scope:"scene"}` → 즉시 Gemini 응답 → 같은 씬 다음 턴 유지
+- **단계**: `POST /llm/switch {target_provider:"gemini", scope:"scene"}` → 즉시 Gemini 응답 → 같은 씬 다음 턴 유지
 - **PASS 기준**: 200 `active_model` 반영, 같은 씬 내 Gemini 유지
 - **SoT 근거**: API_SPEC §5.8 `POST /llm/switch`, CLAUDE.md §11.1
 

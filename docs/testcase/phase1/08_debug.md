@@ -26,11 +26,12 @@
 
 ### TC-S16-04 — Token Usage 탭 (캐시 토큰)
 
-- **유형**: `AUTO:UI+DB`
-- **단계**: snapshot + `sqlite3 ... "SELECT * FROM token_usage_log"` 대조
+- **유형**: `AUTO:UI`
+- **단계**: debug_mode ON에서 턴 진행 → DebugConsole Token Usage 탭 snapshot + SSE `token_usage` 이벤트(debug 모드만 발화) 대조
 - **PASS 기준**: turn_id별 input/output + 누적 + `cache_read_tokens`/`cache_creation_tokens` 표시
-- **FAIL 신호**: 캐시 토큰 컬럼 미표시
-- **SoT 근거**: 체크리스트 S-16, CLAUDE.md §11.5(token_usage_log)
+- **FAIL 신호**: 캐시 토큰 필드 미표시
+- **SoT 근거**: 체크리스트 S-16, API_SPEC §6.3.8(`token_usage` SSE 페이로드)
+- **비고**: 캐시 토큰은 SSE `token_usage` 페이로드로만 전달됨. `token_usage_log` 테이블은 코드가 INSERT하지 않으므로 sqlite3 대조 불가(검증 메서드 정정)
 
 ### TC-S16-05 — Memory 탭 (slot_type 라벨)
 
