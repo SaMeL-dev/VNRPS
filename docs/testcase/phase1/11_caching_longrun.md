@@ -10,18 +10,18 @@
 
 ### TC-CACHE-01 — 첫 턴 캐시 생성
 
-- **유형**: `AUTO:DB+LOG`
-- **단계**: 새 세션 첫 턴 → token_usage_log 확인
-- **PASS 기준**: `cache_creation_input_tokens > 0`, `cache_read_input_tokens = 0`
-- **SoT 근거**: 체크리스트 11-B, CLAUDE.md §11.5
-- **비고**: `ENABLE_PROMPT_CACHING` 운영 토글 ON 전제(메모리 QA3). OFF면 `SKIP`
+- **유형**: `AUTO:API+LOG`
+- **단계**: debug_mode ON + 새 세션 첫 턴 → SSE `token_usage` 이벤트 / 백엔드 캐시 로그 확인
+- **PASS 기준**: `cache_creation_tokens > 0`, `cache_read_tokens = 0`
+- **SoT 근거**: 체크리스트 11-B, API_SPEC §6.3.8(`cache_creation_tokens`/`cache_read_tokens`)
+- **비고**: `ENABLE_PROMPT_CACHING` 운영 토글 ON 전제(메모리 QA3). OFF면 `SKIP`. 캐시 토큰은 SSE 페이로드 필드명 `cache_creation_tokens`/`cache_read_tokens`(Anthropic raw `*_input_tokens` 아님). `token_usage_log` 테이블은 미사용
 
 ### TC-CACHE-02 — 두 번째 턴 캐시 히트
 
-- **유형**: `AUTO:DB`
-- **PASS 기준**: 두 번째 턴 `cache_read_input_tokens > 0`
-- **FAIL 신호**: 매 턴 cache_creation만(캐시 미작동)
-- **SoT 근거**: 체크리스트 11-B
+- **유형**: `AUTO:API`
+- **PASS 기준**: 두 번째 턴 SSE `token_usage`의 `cache_read_tokens > 0`
+- **FAIL 신호**: 매 턴 `cache_creation_tokens`만(캐시 미작동)
+- **SoT 근거**: 체크리스트 11-B, API_SPEC §6.3.8
 
 ### TC-CACHE-03 — 정적 prefix 최소 토큰
 

@@ -355,6 +355,7 @@ class Orchestrator:
         story_loader: StoryLoader,
         settings,
         memory_repo=None,
+        token_usage_repo=None,
     ) -> None:
         self._turns = turns_repo
         self._regen = regen_repo
@@ -370,6 +371,9 @@ class Orchestrator:
         # 안에 박는 11-B 패턴이라 단순 헬퍼 호출만 필요 → 매니저 우회.
         # None 전달 시 게이지 시드/갱신 비활성화 (graceful degradation).
         self._memory_repo = memory_repo
+        # token_usage_log 영속화용 (API_SPEC §11.5 / §11.6). debug 모드에서만
+        # emit_token_usage 직후 같은 db 세션으로 INSERT. None이면 영속화 비활성화.
+        self._token_usage_repo = token_usage_repo
 
     async def process_turn(
         self,
@@ -751,18 +755,39 @@ class Orchestrator:
         # Gemini 호출 시에는 cache_* 키가 last_usage에 없으므로 .get(default=0) 안전.
         if debug_enabled:
             usage = self._llm.last_usage or {}
+            usage_model = (
+                self._settings.llm.claude.model
+                if active_provider == "claude"
+                else self._settings.llm.gemini.model
+            )
+            usage_input = usage.get("input_tokens", 0)
+            usage_output = usage.get("output_tokens", 0)
+            usage_cache_read = usage.get("cache_read_tokens", 0)
+            usage_cache_creation = usage.get("cache_creation_tokens", 0)
             await emitter.emit_token_usage(
                 TokenUsagePayload(
-                    input_tokens=usage.get("input_tokens", 0),
-                    output_tokens=usage.get("output_tokens", 0),
-                    model=self._settings.llm.claude.model
-                    if active_provider == "claude"
-                    else self._settings.llm.gemini.model,
+                    input_tokens=usage_input,
+                    output_tokens=usage_output,
+                    model=usage_model,
                     cost_usd=0.0,
-                    cache_read_tokens=usage.get("cache_read_tokens", 0),
-                    cache_creation_tokens=usage.get("cache_creation_tokens", 0),
+                    cache_read_tokens=usage_cache_read,
+                    cache_creation_tokens=usage_cache_creation,
                 )
             )
+            # token_usage_log 영속화 (API_SPEC §11.5). 같은 debug 게이트 + 같은 db 세션.
+            # cost_usd는 decimal 문자열 컬럼이라 SSE의 0.0과 정합되게 "0.0" 전달.
+            # candidate_id=None: 메인 턴 (Regenerate가 아님).
+            if self._token_usage_repo is not None:
+                await self._token_usage_repo.add(
+                    turn_id=new_turn_id,
+                    model=usage_model,
+                    input_tokens=usage_input,
+                    output_tokens=usage_output,
+                    cost_usd="0.0",
+                    candidate_id=None,
+                    cache_read_tokens=usage_cache_read,
+                    cache_creation_tokens=usage_cache_creation,
+                )
 
         # ── 14. turn_complete ──
         duration_ms = int((time.monotonic() - t0) * 1000)

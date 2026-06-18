@@ -37,6 +37,7 @@ from vnrps.schemas.sse import (
     SceneImagePayload,
     SuggestionsPayload,
     TextChunkPayload,
+    TokenUsagePayload,
     TurnPausedPayload,
 )
 from vnrps.sse.emitter import SSEEmitter
@@ -64,6 +65,7 @@ class RegenManager:
         image_adapter: ComfyUIAdapter,
         story_loader: StoryLoader,
         settings,
+        token_usage_repo=None,
     ) -> None:
         self._turns = turns_repo
         self._regen = regen_repo
@@ -72,6 +74,10 @@ class RegenManager:
         self._image = image_adapter
         self._story = story_loader
         self._settings = settings
+        # token_usage_log 영속화용 (API_SPEC §11.5 / §11.6). debug 모드에서만
+        # emit_token_usage 직후 같은 db 세션으로 INSERT. None이면 영속화 비활성화.
+        # 메인 턴(Orchestrator)과 동일 패턴 — 단일 db 공유, 핸들러의 기존 commit이 영속화.
+        self._token_usage_repo = token_usage_repo
 
     async def process_regenerate(
         self,
@@ -440,6 +446,49 @@ class RegenManager:
         if actual_candidate_id != next_candidate_id:
             # 불일치가 발생한 경우 — 동시 요청 등 예외 상황. 그대로 진행
             pass
+
+        # ── 12.5. token_usage (debug 모드만) ──
+        # API_SPEC §6 Regenerate SSE 시퀀스: token_usage는 debug 모드 시 발화.
+        # 메인 턴(Orchestrator step 13)과 동일 패턴 — last_usage에서 토큰 추출,
+        # model은 활성 provider 모델값, cache_* 키는 Gemini 시 부재라 .get(default=0) 안전.
+        # TokenUsagePayload에는 candidate_id 필드가 없으므로(Forbidden 9) SSE에는 미포함.
+        # candidate 식별은 아래 DB 영속화의 candidate_id 컬럼으로 추적한다.
+        # Regen은 한 호출에 후보 1개 생성 → token_usage도 1회/1행.
+        if debug_enabled:
+            usage = self._llm.last_usage or {}
+            usage_model = (
+                self._settings.llm.claude.model
+                if active_provider == "claude"
+                else self._settings.llm.gemini.model
+            )
+            usage_input = usage.get("input_tokens", 0)
+            usage_output = usage.get("output_tokens", 0)
+            usage_cache_read = usage.get("cache_read_tokens", 0)
+            usage_cache_creation = usage.get("cache_creation_tokens", 0)
+            await emitter.emit_token_usage(
+                TokenUsagePayload(
+                    input_tokens=usage_input,
+                    output_tokens=usage_output,
+                    model=usage_model,
+                    cost_usd=0.0,
+                    cache_read_tokens=usage_cache_read,
+                    cache_creation_tokens=usage_cache_creation,
+                )
+            )
+            # token_usage_log 영속화 (API_SPEC §11.5). 같은 debug 게이트 + 같은 db 세션.
+            # cost_usd는 decimal 문자열 컬럼이라 SSE의 0.0과 정합되게 "0.0" 전달.
+            # candidate_id=actual_candidate_id: Regenerate면 후보 id 채움 (§11.5 정합).
+            if self._token_usage_repo is not None:
+                await self._token_usage_repo.add(
+                    turn_id=current_turn_id,
+                    model=usage_model,
+                    input_tokens=usage_input,
+                    output_tokens=usage_output,
+                    cost_usd="0.0",
+                    candidate_id=actual_candidate_id,
+                    cache_read_tokens=usage_cache_read,
+                    cache_creation_tokens=usage_cache_creation,
+                )
 
         # ── 13. regen_completed ──
         all_candidates = await self._regen.get_candidates(current_turn_id)

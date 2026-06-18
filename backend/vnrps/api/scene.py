@@ -21,6 +21,7 @@ from vnrps.branch.manager import BranchManager
 from vnrps.db.repositories.memory_repo import MemoryRepository
 from vnrps.db.repositories.regen_repo import RegenRepository
 from vnrps.db.repositories.sessions_repo import SessionsRepository
+from vnrps.db.repositories.token_usage_repo import TokenUsageRepository
 from vnrps.db.repositories.turns_repo import TurnsRepository
 from vnrps.orchestrator import Orchestrator, generate_opening_assets
 from vnrps.parser.meta_tags import parse_meta_tags, strip_all_meta_tags
@@ -360,6 +361,7 @@ async def post_scene_turn(
                 regen_repo = RegenRepository(db)
                 sessions_repo = SessionsRepository(db)
                 memory_repo = MemoryRepository(db)
+                token_usage_repo = TokenUsageRepository(db)
 
                 memory_manager = svc.get_memory_manager(
                     story_id=ctx.story_id,
@@ -380,6 +382,7 @@ async def post_scene_turn(
                     story_loader=svc.story_loader,
                     settings=settings,
                     memory_repo=memory_repo,  # v0.2.15 게이지 시스템용
+                    token_usage_repo=token_usage_repo,  # token_usage_log 영속화
                 )
 
                 await orchestrator.process_turn(
@@ -491,6 +494,7 @@ async def post_scene_turn_regenerate(
                 turns_repo = TurnsRepository(db)
                 regen_repo = RegenRepository(db)
                 memory_repo = MemoryRepository(db)
+                token_usage_repo = TokenUsageRepository(db)
 
                 # 마지막 턴 존재 여부 검증
                 current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
@@ -554,6 +558,7 @@ async def post_scene_turn_regenerate(
                     image_adapter=svc.image_adapter,
                     story_loader=svc.story_loader,
                     settings=settings,
+                    token_usage_repo=token_usage_repo,  # token_usage_log 영속화
                 )
 
                 await regen_manager.process_regenerate(

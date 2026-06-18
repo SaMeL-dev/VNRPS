@@ -15,7 +15,7 @@
 ### TC-S14-02 — short_term 슬롯 직접 수정 → 다음 턴 영향
 
 - **유형**: `AUTO:API+DB`
-- **단계**: `POST /memory/edit {layer:"short_term", ...}` → 다음 턴 시스템 프롬프트 주입 확인(디버그/로그)
+- **단계**: `POST /memory/edit {tier:"short_term", entry_id, patch:{...}}` → 다음 턴 시스템 프롬프트 주입 확인(디버그/로그)
 - **PASS 기준**: 200 + DB 슬롯 변경 + 다음 턴 프롬프트에 반영
 - **FAIL 신호**: 편집 미반영 / 동시성 시 409 미처리
 - **SoT 근거**: API_SPEC §5.5, SPEC §3.x S-14, ARCHITECTURE §3.4
