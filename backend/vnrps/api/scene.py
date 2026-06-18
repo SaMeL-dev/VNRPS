@@ -494,6 +494,7 @@ async def post_scene_turn_regenerate(
                 turns_repo = TurnsRepository(db)
                 regen_repo = RegenRepository(db)
                 memory_repo = MemoryRepository(db)
+                token_usage_repo = TokenUsageRepository(db)
 
                 # 마지막 턴 존재 여부 검증
                 current_turn_id = await turns_repo.get_current_turn_id(ctx.session_id)
@@ -557,6 +558,7 @@ async def post_scene_turn_regenerate(
                     image_adapter=svc.image_adapter,
                     story_loader=svc.story_loader,
                     settings=settings,
+                    token_usage_repo=token_usage_repo,  # token_usage_log 영속화
                 )
 
                 await regen_manager.process_regenerate(
