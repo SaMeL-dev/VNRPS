@@ -27,6 +27,7 @@ gradle-app.setting
 .claude
 CLAUDE.md
 GEMINI.md
+docs/testcase/dispatch/
 
 # 페르소나·스토리 콘텐츠
 stories/
