@@ -16,6 +16,12 @@ import httpx
 # num_gpu=0 → 해당 추론을 GPU에 올리지 않고 CPU로 실행. ComfyUI SDXL과 GPU 경합 방지.
 _CPU_OPTIONS = {"num_gpu": 0}
 
+# 기본 타임아웃 150s (GitHub issue #25): CPU(num_gpu=0) Gemma 추론은 솔로 ~41s지만
+# 병렬 재요약 연타 시 Ollama NUM_PARALLEL=1 직렬 큐(깊이 ~3)에서 누적 latency가
+# 60s 클라이언트 타임아웃을 초과 → httpx.ReadTimeout 발생(TC-S10-03 재현).
+# 직렬 큐 깊이 ~3 × 솔로 41s + 마진을 수용하도록 60s → 150s 상향.
+_DEFAULT_TIMEOUT = 150.0
+
 
 class SummaryService:
     """씬 요약 서비스. Ollama/Gemma 4 E4B를 통해 6하원칙 기반 JSON 요약 생성.
@@ -33,7 +39,7 @@ class SummaryService:
         self,
         host: str | None = None,
         model: str = "gemma4:e4b",
-        timeout: float = 60.0,
+        timeout: float = _DEFAULT_TIMEOUT,
     ) -> None:
         self._host = host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
         self._model = model

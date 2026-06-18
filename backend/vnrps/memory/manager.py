@@ -127,6 +127,16 @@ class MemoryManager:
         # None이면 백그라운드 재요약 skip (graceful degradation).
         self._session_factory = session_factory
 
+        # ── 동일 entry 재요약 디바운스 (GitHub issue #25 변경 3) ──
+        # 짧은 간격 연속 편집 시 같은 (session_id, tier, entry_id) 재요약이 큐에
+        # 4회 쌓여 150s 타임아웃마저 초과하는 #25 원시 시나리오(18s 간격 4연타) 차단.
+        # 진행 중인 키는 _resummary_inflight에 기록하고, 그 사이 들어온 동일 키 요청은
+        # _resummary_pending에 trailing 플래그만 세운다(coalescing). 진행 태스크가
+        # 끝날 때 pending이면 마지막 1회만 재실행 → 중간 N회는 합쳐서 폐기.
+        # 4계층 구조·DB 스키마 불변(Forbidden 3/5). 순수 in-memory 코얼레싱.
+        self._resummary_inflight: set[tuple[str, str, str]] = set()
+        self._resummary_pending: set[tuple[str, str, str]] = set()
+
     # ────────────────────────────────────────────────────────────────
     # public: Orchestrator가 매 턴 호출 (S-02 step 4)
     # ────────────────────────────────────────────────────────────────
@@ -781,12 +791,95 @@ class MemoryManager:
 
                 await bg_session.commit()
         except Exception as exc:
+            # repr(exc): ReadTimeout처럼 str(exc)가 공란인 예외도 정체를 남긴다(#25).
             logger.error(
                 "_run_resummary_for_entries 백그라운드 세션 실패 (session=%s): %s",
-                session_id, exc,
+                session_id, repr(exc),
             )
 
+    async def _coalesce_resummary(
+        self,
+        session_id: str,
+        tier: str,
+        entry_id: str,
+        trigger: str,
+        *,
+        memory_repo=None,
+        turns_repo=None,
+    ) -> bool:
+        """동일 entry 재요약 trailing-edge 코얼레싱 (#25 변경 3).
+
+        같은 (session_id, tier, entry_id) 재요약이 이미 진행 중이면 실제 작업을
+        실행하지 않고 pending 플래그만 세운 뒤 즉시 반환한다(coalesced=True 경로).
+        진행 중이던 워커는 작업 완료 후 pending이 세워져 있으면 마지막 1회만
+        재실행한다. 결과적으로 18s 간격 4연타 같은 시나리오에서 중간 N회 호출은
+        합쳐지고 Gemma(CPU) 큐에는 최초 1회 + 트레일링 1회만 쌓인다.
+
+        ⚠ asyncio 단일 이벤트 루프 전제(FastAPI/uvicorn). set 갱신은 await 사이에
+        선점되지 않는 동기 구간에서만 수행하므로 별도 Lock 불필요.
+
+        Returns:
+            마지막으로 실행된 워커의 성공 여부(bool). 코얼레싱되어 즉시 반환된
+            경우는 True(에러 아님 — 진행 중 워커가 최신 상태로 갱신할 것).
+        """
+        key = (session_id, tier, entry_id)
+
+        if key in self._resummary_inflight:
+            # 진행 중 → 실제 작업 생략, trailing 재실행만 예약.
+            self._resummary_pending.add(key)
+            logger.debug(
+                "_coalesce_resummary: 진행 중이라 코얼레싱 (%s/%s)", tier, entry_id
+            )
+            return True
+
+        worker = (
+            self._do_resummarize_short_term
+            if tier == "short_term"
+            else self._do_resummarize_long_term
+        )
+
+        self._resummary_inflight.add(key)
+        result = False
+        try:
+            result = await worker(
+                session_id, entry_id, trigger,
+                memory_repo=memory_repo, turns_repo=turns_repo,
+            )
+            # 진행 사이 동일 키 요청이 들어왔으면 마지막 1회만 재실행.
+            while key in self._resummary_pending:
+                self._resummary_pending.discard(key)
+                logger.debug(
+                    "_coalesce_resummary: trailing 재실행 (%s/%s)", tier, entry_id
+                )
+                result = await worker(
+                    session_id, entry_id, trigger,
+                    memory_repo=memory_repo, turns_repo=turns_repo,
+                )
+        finally:
+            self._resummary_inflight.discard(key)
+            self._resummary_pending.discard(key)
+        return result
+
     async def _resummarize_short_term(
+        self,
+        session_id: str,
+        entry_id: str,
+        trigger: str = "turn_edit",
+        *,
+        memory_repo=None,
+        turns_repo=None,
+    ) -> bool:
+        """short_term 재요약 (디바운스 진입점, #25 변경 3).
+
+        동일 (session_id, short_term, entry_id) 재요약이 진행/대기 중이면 실제 호출을
+        합쳐서 마지막 1회만 실행한다. 실제 작업은 _do_resummarize_short_term.
+        """
+        return await self._coalesce_resummary(
+            session_id, "short_term", entry_id, trigger,
+            memory_repo=memory_repo, turns_repo=turns_repo,
+        )
+
+    async def _do_resummarize_short_term(
         self,
         session_id: str,
         entry_id: str,
@@ -899,10 +992,31 @@ class MemoryManager:
             logger.debug("_resummarize_short_term: SummaryService 스텁 — 건너뜀 (%s)", entry_id)
             return False
         except Exception as exc:
-            logger.error("_resummarize_short_term 실패 (%s): %s", entry_id, exc)
+            # repr(exc): httpx.ReadTimeout 등 str(exc)가 공란인 예외도 정체가
+            # 로그에 남게 한다(GitHub issue #25 — 빈 에러 메시지 진단 불가 정정).
+            logger.error("_resummarize_short_term 실패 (%s): %s", entry_id, repr(exc))
             return False
 
     async def _resummarize_long_term(
+        self,
+        session_id: str,
+        entry_id: str,
+        trigger: str = "turn_edit",
+        *,
+        memory_repo=None,
+        turns_repo=None,
+    ) -> bool:
+        """long_term 재요약 (디바운스 진입점, #25 변경 3).
+
+        동일 (session_id, long_term, entry_id) 재요약이 진행/대기 중이면 실제 호출을
+        합쳐서 마지막 1회만 실행한다. 실제 작업은 _do_resummarize_long_term.
+        """
+        return await self._coalesce_resummary(
+            session_id, "long_term", entry_id, trigger,
+            memory_repo=memory_repo, turns_repo=turns_repo,
+        )
+
+    async def _do_resummarize_long_term(
         self,
         session_id: str,
         entry_id: str,
@@ -1028,7 +1142,9 @@ class MemoryManager:
             logger.debug("_resummarize_long_term: SummaryService 스텁 — 건너뜀 (%s)", entry_id)
             return False
         except Exception as exc:
-            logger.error("_resummarize_long_term 실패 (%s): %s", entry_id, exc)
+            # repr(exc): httpx.ReadTimeout 등 str(exc)가 공란인 예외도 정체가
+            # 로그에 남게 한다(GitHub issue #25 — 빈 에러 메시지 진단 불가 정정).
+            logger.error("_resummarize_long_term 실패 (%s): %s", entry_id, repr(exc))
             return False
 
     async def _cascade_purge_after(
