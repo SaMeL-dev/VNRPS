@@ -1,8 +1,8 @@
 /**
  * useSceneStream.ts
- * EventSource 기반 SSE 수신 훅 (API_SPEC §6 이벤트 17종)
+ * EventSource 기반 SSE 수신 훅 (API_SPEC §6 이벤트 18종)
  *
- * 지원 이벤트 17종 (API_SPEC §6.2 기준):
+ * 지원 이벤트 18종 (API_SPEC §6.2 기준):
  *   정상 턴 (9종):
  *     1. turn_started   2. text_chunk      3. audio_fragment  4. scene_image
  *     5. refusal_detected  6. suggestions  7. memory_updated  8. token_usage
@@ -12,8 +12,8 @@
  *     (+ text_chunk / audio_fragment / scene_image / suggestions 재사용 — candidate_id 필드로 구분)
  *   Branch (3종):
  *     12. branch_started  13. branch_progress  14. branch_completed
- *   보조 (3종):
- *     15. turn_paused  16. branch_failed  17. error
+ *   보조 (4종):
+ *     15. turn_paused  16. branch_failed  17. error  18. debug_capture (v0.2.18 신규)
  */
 
 import { useRef, useCallback, useState, useEffect } from "react";
@@ -197,6 +197,16 @@ export interface BranchFailedPayload {
   failed_at: string;
 }
 
+// debug_capture 페이로드 (API_SPEC §6.3.18, v0.2.18 신규)
+// turn_complete 직전, debug.enabled=true 시만 1회 발화. Regenerate 경로 미발화.
+export interface DebugCapturePayload {
+  turn_id: number;
+  prompt_sections: Array<{ label: string; content: string; order: number }>;
+  raw_response: string;
+  parsed_meta_tags: Array<{ tag: string; content: string }>;
+  final_text: string;
+}
+
 // ---- 이벤트 핸들러 인터페이스 ----
 
 export interface SceneStreamHandlers {
@@ -219,6 +229,8 @@ export interface SceneStreamHandlers {
   onBranchProgress?: (payload: BranchProgressPayload) => void;
   onBranchCompleted?: (payload: BranchCompletedPayload) => void;
   onBranchFailed?: (payload: BranchFailedPayload) => void;
+  // 디버그 (v0.2.18 신규)
+  onDebugCapture?: (payload: DebugCapturePayload) => void;
 }
 
 export type StreamStatus = "idle" | "connecting" | "streaming" | "completed" | "error" | "paused";
@@ -431,6 +443,10 @@ function parseAndDispatch(
     case "branch_failed":
       handlers.onBranchFailed?.(payload as BranchFailedPayload);
       setStatus("error");
+      break;
+    // 디버그 이벤트 (v0.2.18 신규) — turn_complete 직전 도착
+    case "debug_capture":
+      handlers.onDebugCapture?.(payload as DebugCapturePayload);
       break;
     default:
       console.debug("[useSceneStream] 알 수 없는 이벤트:", eventType);

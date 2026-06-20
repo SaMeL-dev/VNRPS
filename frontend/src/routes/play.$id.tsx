@@ -89,6 +89,7 @@ import type {
   BranchProgressPayload,
   BranchCompletedPayload,
   BranchFailedPayload,
+  DebugCapturePayload,
 } from "../hooks/useSceneStream";
 
 // ---- 타입 ----
@@ -492,6 +493,14 @@ export default function Play() {
 
   const handleError = useCallback(
     (payload: ErrorPayload) => {
+      // DebugConsole Errors 탭 배선 (S16-07) — fatal 여부와 무관하게 항상 기록
+      debugData.appendSseEvent("error", payload);
+      debugData.appendError(
+        payload.fatal ? "api_error" : "unknown",
+        `[${payload.stage}] ${payload.code}: ${payload.message}`,
+        payload.fallback_applied ? `fallback_applied: ${payload.fallback_applied}` : undefined
+      );
+
       if (payload.fatal) {
         setIsInputDisabled(false);
         streamingTurnIdRef.current = null;
@@ -505,7 +514,7 @@ export default function Play() {
         notifySseError(payload);
       }
     },
-    [showToast, notifySseError]
+    [showToast, notifySseError, debugData]
   );
 
   // Regen SSE 핸들러
@@ -598,6 +607,22 @@ export default function Play() {
     []
   );
 
+  // 디버그 캡처 핸들러 (API_SPEC §6.3.18, v0.2.18 신규) — DebugConsole Prompts/Responses 탭
+  // turn_complete 직전 도착, debug.enabled=true 시만 1회 발화 (메인 턴 한정)
+  const handleDebugCapture = useCallback(
+    (payload: DebugCapturePayload) => {
+      debugData.appendSseEvent("debug_capture", payload);
+      debugData.appendPrompt(payload.turn_id, payload.prompt_sections);
+      debugData.appendResponse(
+        payload.turn_id,
+        payload.raw_response,
+        payload.parsed_meta_tags,
+        payload.final_text
+      );
+    },
+    [debugData]
+  );
+
   // SSE 훅 (branch 핸들러 실구현)
   const { startStream } = useSceneStream({
     onTurnStarted: handleTurnStarted,
@@ -615,6 +640,7 @@ export default function Play() {
     onBranchProgress: handleBranchProgress,
     onBranchCompleted: handleBranchCompleted,
     onBranchFailed: handleBranchFailed,
+    onDebugCapture: handleDebugCapture,
     onMemoryUpdated: (p: MemoryUpdatedPayload) => {
       console.debug("[memory_updated]", p);
       debugData.appendSseEvent("memory_updated", p);

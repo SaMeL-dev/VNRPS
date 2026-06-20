@@ -454,6 +454,13 @@ export default function DebugConsole({
                         <BreakdownRow label="응답" value={entry.breakdown.response} />
                       </div>
                     )}
+                    {/* 프롬프트 캐싱 통계 (API_SPEC §6.3.8 v0.2.12, 11단계-B) */}
+                    {(entry.cache_read_tokens !== undefined || entry.cache_creation_tokens !== undefined) && (
+                      <div className="text-[11px] text-[#636363] space-y-0.5 pt-1 border-t border-black/5">
+                        <BreakdownRow label="캐시 읽기" value={entry.cache_read_tokens ?? 0} />
+                        <BreakdownRow label="캐시 생성" value={entry.cache_creation_tokens ?? 0} />
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -813,6 +820,46 @@ export function useDebugConsoleData() {
     [invalidate]
   );
 
+  // debug_capture SSE (API_SPEC §6.3.18, v0.2.18 신규) — Prompts 탭 데이터 출처.
+  // 백엔드는 label/content/order만 송신 — colorClass는 프론트가 label로 결정.
+  const appendPrompt = useCallback(
+    (turnId: number, sections: Array<{ label: string; content: string; order: number }>) => {
+      const entry: PromptEntry = {
+        turnId,
+        sections: [...sections]
+          .sort((a, b) => a.order - b.order)
+          .map((section) => ({
+            label: section.label,
+            content: section.content,
+            colorClass: PROMPT_SECTION_COLORS[section.label] ?? PROMPT_SECTION_COLORS["default"],
+          })),
+      };
+      stateRef.current.prompts = [...stateRef.current.prompts, entry];
+      invalidate();
+    },
+    [invalidate]
+  );
+
+  // debug_capture SSE (API_SPEC §6.3.18, v0.2.18 신규) — Responses 탭 데이터 출처.
+  const appendResponse = useCallback(
+    (
+      turnId: number,
+      rawResponse: string,
+      parsedMetaTags: Array<{ tag: string; content: string }>,
+      finalText: string
+    ) => {
+      const entry: ResponseEntry = {
+        turnId,
+        rawResponse,
+        parsedMetaTags,
+        finalText,
+      };
+      stateRef.current.responses = [...stateRef.current.responses, entry];
+      invalidate();
+    },
+    [invalidate]
+  );
+
   const clearAll = useCallback(() => {
     stateRef.current = {
       tokenUsageLog: [],
@@ -831,6 +878,8 @@ export function useDebugConsoleData() {
     appendSseEvent,
     appendError,
     appendMemoryUpdated,
+    appendPrompt,
+    appendResponse,
     clearAll,
   };
 }
