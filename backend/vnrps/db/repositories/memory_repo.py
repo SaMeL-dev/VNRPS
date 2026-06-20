@@ -6,7 +6,7 @@ from typing import Optional
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vnrps.db.models import Goal, LongTermMemory, Relation, ShortTermMemory
+from vnrps.db.models import Goal, LongTermMemory, Relation, ShortTermMemory, Turn
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +147,7 @@ class MemoryRepository:
             entry["characters"] = json.dumps(entry["characters"], ensure_ascii=False)
 
         now = datetime.utcnow()
+        anchor_row = None
         if anchor_relative_to:
             anchor_stmt = select(model).where(
                 model.entry_id == anchor_relative_to,
@@ -161,6 +162,26 @@ class MemoryRepository:
                 else:
                     now = ref_ts + timedelta(seconds=1)
 
+        # short_term / long_term: turn_id_start / turn_id_end NOT NULL 자동 도출
+        # relations / goals 는 turn_id 컬럼이 없으므로 절대 건드리지 않음
+        if tier in ("short_term", "long_term"):
+            if "turn_id_start" not in entry or "turn_id_end" not in entry:
+                if anchor_row is not None:
+                    # anchor 엔트리의 턴 범위 상속
+                    entry.setdefault("turn_id_start", anchor_row.turn_id_start)
+                    entry.setdefault("turn_id_end", anchor_row.turn_id_end)
+                else:
+                    # turns 테이블 max(turn_id) 조회 → 0개면 0
+                    max_stmt = select(func.max(Turn.turn_id)).where(
+                        Turn.session_id == session_id
+                    )
+                    max_result = await self._session.execute(max_stmt)
+                    max_turn_id = max_result.scalar_one_or_none() or 0
+                    print("DEBUG max_turn_id:", max_turn_id)
+                    entry.setdefault("turn_id_start", max_turn_id)
+                    entry.setdefault("turn_id_end", max_turn_id)
+
+        print("DEBUG entry before model:", entry)
         row = model(
             entry_id=entry_id,
             session_id=session_id,
