@@ -574,6 +574,8 @@ LLM 환각·백엔드 버그로 잘못 저장된 메모리를 사용자가 직�
 
 `anchor`는 시간순 정렬 기준 위·아래. 내부적으로 기준 엔트리의 `updated_at` 기준 ±1초로 처리.
 
+`short_term` / `long_term` 추가 시 `entry`에 `turn_id_start` / `turn_id_end`(NOT NULL)를 생략하면 백엔드가 자동 도출한다: `anchor` 지정 시 기준 엔트리의 턴 범위(`turn_id_start` / `turn_id_end`)를 상속, 미지정 시 현재 세션 `turns`의 `max(turn_id)`(턴 0개면 0)를 start=end로 채운다. `entry`에 명시한 값이 있으면 그 값을 우선한다. `relations` / `goals`는 turn_id 컬럼이 없어 해당 없음.
+
 #### 5.6.3 응답 (201)
 ```json
 {
