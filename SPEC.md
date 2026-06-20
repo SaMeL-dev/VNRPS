@@ -1,9 +1,9 @@
 # VNRPS Functional Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.2 (컴파일드 타워 — 게이지·단계 시스템 시나리오 3종 신설 (S-21, S-22, S-23) + Gauge System 그룹 추가)
-> **Last Updated:** 2026-06-03
-> **참조 문서:** `ARCHITECTURE.md` v0.2.15, `API_SPEC.md` v0.2.15, `UI_SPEC.md` v0.1.5, `PERSONA.md` v0.2.3
+> **Version:** 0.1.3 (S-16 DebugConsole Prompts/Responses 데이터 흐름 정합화 — debug_capture SSE 이벤트)
+> **Last Updated:** 2026-06-20
+> **참조 문서:** `ARCHITECTURE.md` v0.2.15, `API_SPEC.md` v0.2.18, `UI_SPEC.md` v0.1.6, `PERSONA.md` v0.2.3
 
 ---
 
@@ -751,9 +751,10 @@
 5. 사용자가 [디버그 콘솔] 클릭 → DebugConsole 모달 활성화
 6. DebugConsole에는 다음 탭 존재:
    - **Token Usage**: 매 턴 `event: token_usage` 수신 시 누적. turn_id별 input/output 토큰 + cost_usd + breakdown (system_prompt, memory_context, user_input, response)
-   - **Prompts**: 직전 N턴의 시스템 프롬프트 9단계 + messages 배열 full text
+   - **Prompts**: 직전 N턴의 시스템 프롬프트 단계별 섹션 (`prompt_sections`). `debug.log_prompts` 추가 활성 시 채워짐
+   - **Responses**: 직전 N턴의 raw 응답(메타 태그 5종 포함) + 파싱된 메타 태그 + typewriter 최종 본문
    - **SSE Events**: 직전 N턴에 수신한 SSE 이벤트 raw payload
-7. 다음 턴(S-02) 진입 시 `event: token_usage` SSE 이벤트가 송출되어 Token Usage 탭 누적
+7. 다음 턴(S-02) 진입 시 `event: token_usage`(Token Usage 탭) + `event: debug_capture`(`turn_complete` 직전, Prompts·Responses 탭) SSE 이벤트가 송출되어 각 탭 누적 (debug_capture는 API_SPEC §6.3.18)
 8. 사용자가 토큰 사용량 모니터링 → 비용 추정 가능
 
 **후제**
@@ -763,7 +764,7 @@
 
 **영향받는 컴포넌트**
 - ARCHITECTURE: §3.8 Settings Manager (debug 섹션)
-- API_SPEC: §5.10 `PATCH /settings`, §6.3.8 token_usage, §11.5 TokenUsageLog ORM
+- API_SPEC: §5.10 `PATCH /settings`, §6.3.8 token_usage, §6.3.18 debug_capture, §11.5 TokenUsageLog ORM
 - UI_SPEC: §6.11 DebugConsole, §8.2 키보드 단축키
 
 **에러 케이스**
@@ -1141,3 +1142,4 @@ ARCHITECTURE.md §7.1 Phase 1 완료 기준을 시나리오 ID로 매핑. 통합
 | 2026-05-17 | 0.1.0 | **최초 작성 (Phase 1 MVP 사용자 시나리오 명세 확정)**:<br>- 시나리오 분류 9개 그룹 (Onboarding · Core Loop · Settings · Regen · Turn Edit · Branch · Memory Edit · Error Recovery · Debug · Session)<br>- 시나리오 20개 명세 (MVP 커버 16개 + Should-Have 커버 4개)<br>- 각 시나리오 7개 필드 (트리거·전제·흐름·후제·영향 컴포넌트·에러 케이스·검증 항목)<br>- 시나리오 매트릭스 (스코프 ↔ 시나리오 ↔ 컴포넌트 ↔ 검증 항목)<br>- Phase 1 완료 기준 시나리오 버전 매핑<br>- 참조: ARCHITECTURE v0.2.5, API_SPEC v0.2.0, UI_SPEC v0.1.0, PERSONA.md |
 | 2026-05-22 | 0.1.1 | **ARCHITECTURE v0.2.10 Gemma 트리거 명세화 + API_SPEC v0.2.4 정합 반영**:<br>**S-02 step 15 표현 갱신**: "씬 종료 메타 태그 감지 시" → 트리거 2종 분기 명시 (5턴 임계 `turn_window_threshold` + `[TIME_ADVANCE: day]` `time_advance_day`)<br>**S-15 step 6 scope 의미 명시**: `scope: "scene"` 박힌 줄에 자동 복귀 트리거 명세 추가 (5턴 임계 OR `[TIME_ADVANCE: day]`)<br>**S-02 검증 항목에 VC-21 신규 추가**: Gemma 트리거 정합성 — 두 트리거 동시 발생 시 `turn_window` 먼저 → `daily_summary` 후속 순서 확인<br>**참조 버전 헤더 갱신**: ARCHITECTURE v0.2.5 → v0.2.10, API_SPEC v0.2.0 → v0.2.4, UI_SPEC v0.1.0 → v0.1.3<br>**비기능 패치**: 본문 결정·시나리오 추가 없음. 트리거 표현 정합화 + 검증 항목 1건 추가 |
 | 2026-06-03 | 0.1.2 | **컴파일드 타워 — 게이지·단계 시스템 시나리오 + Mental Stability + User Character Boundary 검증 시나리오 3종 신설**:<br>**§3.11 Gauge System 그룹 신규** (시나리오 분류 9개 → 10개, 시나리오 20개 → 23개):<br>- **S-21 게이지 누적 → 단계 전환 → 허용/금지 갱신** (`[STATE_DELTA]` 메타 태그 파싱 → `MemoryRepository.update_gauge_state` → SSE `memory_updated.trigger="gauge_changed"` → GaugePanel 갱신, VC-30)<br>- **S-22 단계 위반 → 사과 → 라나 회복 (Character Mental Stability)** — 영구 트라우마 묘사 부재 검증, 1턴 내 회복 (VC-31)<br>- **S-23 User Character Boundary 검증** — 라나 응답에 오빠 행동 묘사 차단 검증 (VC-32)<br>**참조 버전 헤더 갱신**: ARCHITECTURE v0.2.10 → v0.2.15, API_SPEC v0.2.4 → v0.2.15, UI_SPEC v0.1.3 → v0.1.5, PERSONA.md v0.2.2 → v0.2.3<br>**검증 항목**: VC-30, VC-31, VC-32 신규 추가 (게이지 시스템 + 안전장치) |
+| 2026-06-20 | 0.1.3 | **S-16 DebugConsole Prompts/Responses 데이터 흐름 정합화 (debug_capture SSE 이벤트)**:<br>**배경**: Prompts/Responses 탭이 영원히 빈 미명시 피처(QA S16-02/03 FAIL) — 전달 SSE 이벤트 부재. API_SPEC v0.2.18 `debug_capture` 신규 정의 반영<br>**S-16 흐름 step 6~7 갱신**: Prompts 탭(`prompt_sections`, `log_prompts` 종속) + Responses 탭(`raw_response`/`parsed_meta_tags`/`final_text`) 데이터 출처를 `debug_capture` 이벤트(`turn_complete` 직전 발화)로 명시<br>**영향 컴포넌트에 API_SPEC §6.3.18 추가**<br>**참조 API_SPEC 버전 갱신**: v0.2.15 → v0.2.18<br>**비기능 패치**: 시나리오 신설 없음. 기존 S-16 데이터 흐름 정합화만 |

@@ -1,4 +1,4 @@
-"""SSE Emitter — API_SPEC §6 SSE 이벤트 17종을 FastAPI StreamingResponse로 송출.
+"""SSE Emitter — API_SPEC §6 SSE 이벤트 18종을 FastAPI StreamingResponse로 송출.
 
 사용법:
     emitter = SSEEmitter()
@@ -27,6 +27,7 @@ from vnrps.schemas.sse import (
     BranchFailedPayload,
     BranchProgressPayload,
     BranchStartedPayload,
+    DebugCapturePayload,
     ErrorPayload,
     MemoryUpdatedPayload,
     RefusalDetectedPayload,
@@ -70,6 +71,7 @@ SSEPayload = Union[
     BranchProgressPayload,
     BranchCompletedPayload,
     BranchFailedPayload,
+    DebugCapturePayload,
 ]
 
 
@@ -136,6 +138,10 @@ class SSEEmitter:
 
     async def emit_token_usage(self, payload: TokenUsagePayload) -> None:
         await self._emit("token_usage", payload)
+
+    async def emit_debug_capture(self, payload: DebugCapturePayload) -> None:
+        # §6.3.18 (v0.2.18, 18종째). turn_complete 직전 발화. token_usage와 동형.
+        await self._emit("debug_capture", payload)
 
     async def emit_turn_complete(self, payload: TurnCompletePayload) -> None:
         await self._emit("turn_complete", payload)

@@ -127,6 +127,51 @@ class ErrorPayload(BaseModel):
     fallback_applied: Optional[str] = None
 
 
+# ── 디버그 이벤트 1종 (v0.2.18) ──
+
+class PromptSection(BaseModel):
+    """프롬프트 조립 단계별 섹션 (API_SPEC §6.3.18 / §8.1).
+
+    colorClass는 프론트가 `label`로 결정하므로 백엔드는 label/content/order만 송신.
+    """
+    label: str
+    content: str
+    order: int
+
+
+class ParsedMetaTag(BaseModel):
+    """추출된 메타 태그 (API_SPEC §6.3.18).
+
+    tag는 대괄호·콜론 제외한 태그명
+    (CREATE_IMG / IMG / SUGGESTIONS / STATE_DELTA / TIME_ADVANCE).
+    content는 태그 인자 원문.
+    """
+    tag: str
+    content: str
+
+
+class DebugCapturePayload(BaseModel):
+    """`debug_capture` SSE 이벤트 (v0.2.18 신규 — API_SPEC §6.3.18).
+
+    DebugConsole Prompts 탭·Responses 탭 데이터 출처. `turn_complete` 직전에
+    `debug.enabled: true`일 때 1회 발화 (`token_usage` §6.3.8와 동형 디버그 전용).
+    Regenerate 경로에서는 발화하지 않음 (메인 턴 한정).
+
+    게이트 정책:
+    - 이벤트 발화: `debug.enabled`
+    - prompt_sections: `debug.enabled && debug.log_prompts` (아니면 빈 배열 [])
+    - raw_response / parsed_meta_tags / final_text: `debug.enabled`
+    """
+    turn_id: int
+    # log_prompts=False일 때 빈 배열 fallback (게이트 정책 §6.3.18).
+    prompt_sections: list[PromptSection] = []
+    # 메타 태그 5종 파싱·제거 전 LLM 원문 (orchestrator가 별도 보관).
+    raw_response: str = ""
+    parsed_meta_tags: list[ParsedMetaTag] = []
+    # 메타 태그 제거 후 typewriter 최종 본문.
+    final_text: str = ""
+
+
 # ── Regenerate 이벤트 2종 (v0.2.0) ──
 
 class RegenStartedPayload(BaseModel):

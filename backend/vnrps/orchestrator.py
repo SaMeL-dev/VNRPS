@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,8 +37,11 @@ from vnrps.tts.dispatcher import (
 )
 from vnrps.schemas.sse import (
     AudioFragmentPayload,
+    DebugCapturePayload,
     ErrorPayload,
     MemoryUpdatedPayload,
+    ParsedMetaTag,
+    PromptSection,
     SceneImagePayload,
     SuggestionsPayload,
     TextChunkPayload,
@@ -789,6 +793,30 @@ class Orchestrator:
                     cache_creation_tokens=usage_cache_creation,
                 )
 
+        # ── 13.5. debug_capture (debug 모드만, turn_complete 직전) ──
+        # API_SPEC §6.3.18 (v0.2.18): DebugConsole Prompts/Responses 탭 데이터 출처.
+        # turn_complete 수신 시 프론트가 SSE 연결을 닫으므로 반드시 그 앞에 발화 (§6.4).
+        # 게이트:
+        #   - 이벤트 발화 = debug.enabled (마스터 스위치)
+        #   - prompt_sections = debug.enabled && debug.log_prompts (아니면 [])
+        #   - raw_response / parsed_meta_tags / final_text = debug.enabled
+        # raw_response는 메타 파싱 전 LLM 원문(full_response) 그대로 — parse_meta_tags는
+        # full_response를 변형하지 않으므로 여기서 원문 보존이 유지된다.
+        if debug_enabled:
+            log_prompts = bool(getattr(self._settings.debug, "log_prompts", False))
+            prompt_sections = (
+                build_prompt_sections(system_blocks) if log_prompts else []
+            )
+            await emitter.emit_debug_capture(
+                DebugCapturePayload(
+                    turn_id=new_turn_id,
+                    prompt_sections=prompt_sections,
+                    raw_response=full_response,
+                    parsed_meta_tags=build_parsed_meta_tags(parsed),
+                    final_text=cleaned_for_db,
+                )
+            )
+
         # ── 14. turn_complete ──
         duration_ms = int((time.monotonic() - t0) * 1000)
         await emitter.emit_turn_complete(
@@ -1292,6 +1320,76 @@ async def generate_opening_assets(
             logger.warning("opening tts save 실패 (session=%s): %s", session_id, exc)
 
     await asyncio.gather(_image_task(), _tts_task(), return_exceptions=True)
+
+
+# ── debug_capture 헬퍼 (v0.2.18, API_SPEC §6.3.18) ──
+
+# 프롬프트 블록 본문 첫 줄 `[N] Label` 패턴. order(정수) + label 추출.
+_PROMPT_SECTION_HEADER_RE = re.compile(r"^\s*\[(\d+)\]\s*(.+?)\s*$")
+
+
+def build_prompt_sections(system_blocks: list[dict]) -> list[PromptSection]:
+    """system content block 배열 → debug_capture.prompt_sections (§6.3.18).
+
+    각 블록 본문 첫 줄의 `[N] Label`에서 order·label을 추출한다.
+    헤더 매칭 실패 시 order는 블록 인덱스(1-base), label은 첫 줄 원문 fallback.
+    colorClass는 프론트가 label로 결정하므로 백엔드는 label/content/order만 송신.
+    """
+    sections: list[PromptSection] = []
+    for idx, block in enumerate(system_blocks):
+        if not isinstance(block, dict):
+            continue
+        text = block.get("text") or ""
+        first_line = text.split("\n", 1)[0]
+        m = _PROMPT_SECTION_HEADER_RE.match(first_line)
+        if m is not None:
+            order = int(m.group(1))
+            label = m.group(2)
+        else:
+            order = idx + 1
+            label = first_line.strip() or f"Section {idx + 1}"
+        sections.append(PromptSection(label=label, content=text, order=order))
+    return sections
+
+
+def build_parsed_meta_tags(parsed) -> list[ParsedMetaTag]:
+    """ParseResult → debug_capture.parsed_meta_tags (§6.3.18).
+
+    tag는 대괄호·콜론 제외 태그명, content는 인자 원문.
+    parser가 실제 추출한 값만 포함 (CREATE_IMG 다중 / IMG 위치 / SUGGESTIONS /
+    STATE_DELTA / TIME_ADVANCE).
+    """
+    tags: list[ParsedMetaTag] = []
+
+    for prompt in parsed.create_img_prompts:
+        tags.append(ParsedMetaTag(tag="CREATE_IMG", content=prompt))
+
+    for pos in parsed.img_positions:
+        # [IMG]는 인자가 없는 placeholder. content는 위치 인덱스 문자열로 표기.
+        tags.append(ParsedMetaTag(tag="IMG", content=f"index={pos.index}"))
+
+    if parsed.suggestions:
+        tags.append(
+            ParsedMetaTag(
+                tag="SUGGESTIONS",
+                content="|||".join(parsed.suggestions),
+            )
+        )
+
+    if parsed.state_delta:
+        # {"affection": int|None, "submission": int|None} → "affection=+N, submission=+M"
+        parts = [
+            f"{k}={v:+d}"
+            for k, v in parsed.state_delta.items()
+            if v is not None
+        ]
+        if parts:
+            tags.append(ParsedMetaTag(tag="STATE_DELTA", content=", ".join(parts)))
+
+    if parsed.time_advance:
+        tags.append(ParsedMetaTag(tag="TIME_ADVANCE", content=parsed.time_advance))
+
+    return tags
 
 
 def _stage_threshold_table(stages_def: Optional[dict]) -> list[dict]:

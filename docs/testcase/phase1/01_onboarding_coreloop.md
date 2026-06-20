@@ -1,7 +1,7 @@
 # Phase 1 — 01 Onboarding + Core Loop (S-01 ~ S-04)
 
 > 최우선 필수 그룹. 여기 FAIL이면 거의 모든 후속 그룹 BLOCKED.
-> 양식·유형 태그·SSE 17종은 `../README.md` 참조.
+> 양식·유형 태그·SSE 18종은 `../README.md` 참조.
 
 ---
 
@@ -58,7 +58,7 @@
 - **유형**: `AUTO:API`
 - **단계**: `curl -N POST /scene/turn` (본문에 사용자 입력) → SSE 스트림 수신
 - **PASS 기준**: `turn_started` → (`text_chunk`×N, `audio_fragment`, `scene_image`) → `suggestions` → `memory_updated`? → `token_usage` → `turn_complete` 시퀀스. 미정의 이벤트명 없음
-- **FAIL 신호**: turn_complete 미수신 / 이벤트명이 17종 외 / 순서 위반
+- **FAIL 신호**: turn_complete 미수신 / 이벤트명이 18종 외 / 순서 위반
 - **SoT 근거**: API_SPEC §5.1·§6, README §3.2
 
 ### TC-S02-02 — 첫 음성 5초 이내 (VC-02)

@@ -12,17 +12,19 @@
 - **PASS 기준**: ON 시 토글 동작, OFF 시 단축키 무반응
 - **SoT 근거**: SPEC §4.3 S-16, UI_SPEC DebugConsole
 
-### TC-S16-02 — Prompts 탭 (9단계 조립)
+### TC-S16-02 — Prompts 탭 (단계별 조립)
 
 - **유형**: `AUTO:UI`
-- **PASS 기준**: 9단계 조립 프롬프트 색상 코딩 표시
-- **SoT 근거**: SPEC §3.x S-16, ARCHITECTURE 프롬프트 조립
+- **선행**: `debug.enabled: true` + `debug.log_prompts: true` (Prompts 탭은 `log_prompts` 종속)
+- **PASS 기준**: SSE `debug_capture` 수신 → `prompt_sections`(label·content·order) 단계별 색상 코딩 표시
+- **SoT 근거**: API_SPEC §6.3.18 `debug_capture`, §8.1 프롬프트 조립, UI_SPEC §6.11
 
 ### TC-S16-03 — Responses 탭 (raw + 메타 파싱)
 
 - **유형**: `AUTO:UI`
-- **PASS 기준**: LLM raw 응답 + 메타 태그 5종 파싱 결과 표시
-- **SoT 근거**: CLAUDE.md §11.3
+- **선행**: `debug.enabled: true`
+- **PASS 기준**: SSE `debug_capture` 수신 → `raw_response`(원문) + `parsed_meta_tags`(메타 태그 5종 파싱) + `final_text`(typewriter 최종 본문) 표시
+- **SoT 근거**: API_SPEC §6.3.18 `debug_capture`, CLAUDE.md §11.3
 
 ### TC-S16-04 — Token Usage 탭 (캐시 토큰)
 
@@ -39,10 +41,10 @@
 - **PASS 기준**: working_context + short_term(slot_type 라벨 `turn_window`/`daily_summary`) + long_term 표시
 - **SoT 근거**: CLAUDE.md §11.3.1, §15.3
 
-### TC-S16-06 — SSE Stream 탭 (17종 raw)
+### TC-S16-06 — SSE Stream 탭 (18종 raw)
 
 - **유형**: `AUTO:UI`
-- **PASS 기준**: 직전 턴 SSE 이벤트 raw 표시(README §3.2 17종 범위)
+- **PASS 기준**: 직전 턴 SSE 이벤트 raw 표시(README §3.2 18종 범위)
 - **SoT 근거**: 체크리스트 S-16
 
 ### TC-S16-07 — Errors 탭

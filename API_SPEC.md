@@ -1,8 +1,8 @@
 # VNRPS API Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.2.17 (token_usage_log 영속화 갭 정합화 — §11.6 `TokenUsageRepository` 신설 + orchestrator 배선, QA phase1 05~11 사전검증 검출)
-> **Last Updated:** 2026-06-18
+> **Version:** 0.2.18 (`debug_capture` 신규 SSE 이벤트 추가 — SSE 17→18종, DebugConsole Prompts/Responses 전달 채널. Forbidden 9 정식 패치)
+> **Last Updated:** 2026-06-20
 > **참조 문서:** `ARCHITECTURE.md`
 
 ---
@@ -1692,7 +1692,7 @@ retry: <optional_reconnect_ms>
 
 빈 줄(`\n\n`)이 이벤트 경계. 모든 페이로드는 단일 라인 JSON. 멀티라인이 필요한 텍스트는 `\n` 이스케이프.
 
-### 6.2 이벤트 종류 (정상 턴 9종 + Regenerate 2종(재사용 4종 별도) + Branch 3종 + 보조 3종, v0.2.2 갱신)
+### 6.2 이벤트 종류 (정상 턴 9종 + Regenerate 2종(재사용 4종 별도) + Branch 3종 + 보조 4종 = 18종, v0.2.18 갱신)
 
 **정상 턴 이벤트 (9종)**
 
@@ -1724,13 +1724,14 @@ retry: <optional_reconnect_ms>
 | 13 | `branch_progress` | 복사 단계 변경마다 | 4~여러 회 | stage별 진행률 |
 | 14 | `branch_completed` | 모든 복사 완료 | 1회 | 새 세션 메타 포함 |
 
-**보조 이벤트 (3종)**
+**보조 이벤트 (4종, v0.2.18 갱신)**
 
 | # | 이벤트 | 발화 시점 | 발화 횟수 | 비고 |
 |---|---|---|---|---|
 | (보조) | `turn_paused` | 거부 max retry 초과 등 | 0 또는 1회 | 종료 신호 대체 |
 | (보조) | `branch_failed` | 분기 복사 중 에러 | 0 또는 1회 | `branch_completed` 대체 |
 | (공통) | `error` | 에러 발생 시 | 0 또는 1회 | 단계별 에러 정보 |
+| (디버그) | `debug_capture` | `turn_complete` 직전 | 0 또는 1회 | `debug.enabled` 시만. 프롬프트·raw 응답 캡처 (v0.2.18 신규) |
 
 ### 6.3 이벤트별 페이로드 스키마
 
@@ -2078,6 +2079,43 @@ retry: <optional_reconnect_ms>
 
 `branch_completed` 대체 종료 신호. 프론트는 부모 세션 유지.
 
+#### 6.3.18 `debug_capture` (v0.2.18 신규)
+
+```json
+{
+  "turn_id": 142,
+  "prompt_sections": [
+    { "label": "Persona", "content": "...", "order": 1 },
+    { "label": "Relations/Goals", "content": "...", "order": 4 },
+    { "label": "Output Order", "content": "...", "order": 10 }
+  ],
+  "raw_response": "[CREATE_IMG: lana smiling ...]\n...본문...\n[SUGGESTIONS: a|||b|||c]\n[STATE_DELTA: affection=+1]",
+  "parsed_meta_tags": [
+    { "tag": "CREATE_IMG", "content": "lana smiling ..." },
+    { "tag": "SUGGESTIONS", "content": "a|||b|||c" },
+    { "tag": "STATE_DELTA", "content": "affection=+1" }
+  ],
+  "final_text": "메타 태그가 제거된 typewriter 최종 본문"
+}
+```
+
+DebugConsole의 **Prompts 탭·Responses 탭 데이터 출처**. 모든 응답 처리 종료 후 **`turn_complete` 직전**에 `debug.enabled: true`일 때 1회 발화 (`token_usage` §6.3.8와 동형 디버그 전용 이벤트). 프론트는 `turn_complete` 수신 시 SSE 연결을 닫으므로(§6.4) `debug_capture`는 반드시 그 앞에 도착해야 한다. Regenerate 경로에서는 발화하지 않음 (메인 턴 한정).
+
+**게이트 정책** (DebugConfig §11 토글 정합):
+- **이벤트 발화**: `debug.enabled: true` (마스터 스위치). false면 이벤트 자체 미발화.
+- **`prompt_sections`**: `debug.enabled && debug.log_prompts`일 때만 채움. `log_prompts: false`면 빈 배열(`[]`). 기존 `log_prompts`(Prompts 탭 전용 토글, 시스템 프롬프트 노출 제어) 존중 — `token_usage`가 `log_token_usage`로 게이트되는 것과 동일 철학.
+- **`raw_response` / `parsed_meta_tags` / `final_text`**: `debug.enabled`일 때 채움 (Responses 탭 전용 토글 부재 — 마스터 스위치만으로 노출).
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `turn_id` | int | 캡처 대상 턴 |
+| `prompt_sections` | array | 프롬프트 조립 단계별 섹션 (§8.1). `label`(단계명) · `content`(섹션 본문) · `order`(조립 순서 1~10). 프론트 `PromptEntry.sections`와 매핑 — colorClass는 프론트가 `label`로 결정하므로 백엔드는 `label`/`content`/`order`만 송신 |
+| `raw_response` | string | 메타 태그 5종 파싱·제거 **전** LLM 원문. parser가 메타를 떼기 전 orchestrator가 보관 (스트리밍 `text_chunk`는 이미 메타 제거본이므로 별도 보관 경로 필요) |
+| `parsed_meta_tags` | array | 추출된 메타 태그. `tag`(태그명, 대괄호·콜론 제외) · `content`(태그 인자 원문) |
+| `final_text` | string | 메타 태그 제거 후 typewriter로 노출되는 최종 본문 |
+
+> **Forbidden 9 정식 패치**: 본 이벤트는 SSE 17→18종 확장으로, 메인 세션 API_SPEC §6 정식 패치(v0.2.18)를 통한 추가. `memory_updated.trigger`에 `gauge_changed`를 더한 enum 확장(v0.2.15)에 이은, **신규 이벤트 정식 추가의 첫 선례**. 서브에이전트는 본 §6.3.18 확정 후에만 송수신 코드 작성 가능.
+
 ### 6.4 이벤트 순서 보장
 
 - `turn_started`는 항상 첫 이벤트
@@ -2085,7 +2123,7 @@ retry: <optional_reconnect_ms>
 - `audio_fragment`는 `index` 오름차순
 - `scene_image`는 `placeholder_index` 오름차순 (사후 도착 제외)
 - `turn_complete` 또는 `turn_paused`는 항상 마지막 이벤트
-- 그 외 이벤트(`memory_updated`, `token_usage`, `suggestions`)는 도착 순서 무보장
+- 그 외 이벤트(`memory_updated`, `token_usage`, `suggestions`, `debug_capture`)는 도착 순서 무보장 (단 `debug_capture`는 `turn_complete` 앞에 발화 — 프론트가 종료 신호 수신 시 연결을 닫기 때문)
 
 프론트는 `turn_complete` 또는 `turn_paused` 수신 시점에 SSE 연결 닫고 상태 정리.
 
@@ -3577,3 +3615,4 @@ Branch 실패 케이스 (v0.2.0 신규):
 | 2026-06-03 | 0.2.14 | **QA 3차 라운드 정합화** (compliance-agent 자동 수정 2건 + 사용자 결정 1건):<br>**§5.11.4 + §7.4 캐시 경로 표기 오기 정정** (자동 수정):<br>- 구 `scene_cache/{session_id}/{turn_id}.png` → 신 `scene_cache/{turn_id}.png` (상위 경로 `…/sessions/{session_id}/`에 이미 session_id 포함 — 중첩 오기)<br>- ARCHITECTURE §5.1 폴더 트리 + API_SPEC §5.10.1·§5.18.5 표기와 정합<br>- §5.11.4에 regen 후보 경로(`scene_cache/{turn_id}_regen_{candidate_id}.png`) 추가 명시 (휘발성, 다음 턴 진입 시 폐기)<br>**§7.1 ENABLE_PROMPT_CACHING 운영 토글 명세 추가** (사용자 결정 옵션 A):<br>- `claude_adapter.py`의 모듈 상수 `ENABLE_PROMPT_CACHING`로 캐싱 활성/비활성 전환 가능<br>- Phase 1~2 기본값 `False` (정적 prefix 토큰 안정화 전 비용 부담 회피)<br>- `False`일 때 `attach_cache_control_to_last`는 마커 미부착·`_warn_if_cache_underflow` 미호출 — 일반 호출과 동일 비용<br>- 11-B 결정(캐싱 활성)을 Phase 1~2 한정 비활성으로 운영 토글화. 정적 prefix 4096 tokens 안정 도달 후 복귀<br>**비기능 패치**: 코드 영역 (`backend/vnrps/llm/claude_adapter.py` flag 도입, `orchestrator.py` 이미지 디스크 저장 + persona 로드 로그, `api/scene.py` GET /scene/image 라우터 신설, `memory/summary.py` Ollama `think` 필드 제거, `frontend/src/hooks/useAudioQueue.ts` Promise chain 직렬화, `frontend/src/routes/play.$id.tsx` 듣기 버튼 토글) 동시 갱신.<br>**참조 UI_SPEC 버전**: v0.1.3 → v0.1.4 (§6.5 AudioQueue 듣기/중지 토글 명세 갱신) |
 | 2026-06-17 | 0.2.16 | **QA phase1 03/04 회차 정합화** (3건):<br>**§5.16.3/.4 `POST /turn/delete` — scene_cache `.wav` 정리 추가**:<br>- 구현은 png(+regen png)만 삭제하고 TTS 합본 `{turn_id}.wav`가 잔존하던 누락 보완 (single·cascade 양쪽)<br>- 응답에 `cleaned_audio: int = 0` 필드 신규 (삭제된 wav 수). `TurnDeleteResponse` 동기 (`schemas/turn.py`)<br>- single/cascade 예제 JSON 갱신<br>**코드 회귀 수정 (SoT 표면 변화 없음, 동기 기록용)**:<br>- `regen/manager.py` `_build_messages_exclude_last_assistant` — turn0 빈 `user_input`을 `orchestrator._build_messages`와 동일 placeholder(`"(대화 시작)"`)로 대체. Anthropic Messages API 빈 content 400(INTERNAL_ERROR) 회귀 해소 (QA 5차 fix가 orchestrator에만 적용되고 regen에 누락된 회귀)<br>- `api/scene.py` regen `except`에 `logger.exception` 추가 (메인 턴 핸들러와 정합 — traceback 가시성)<br>- `memory/summary.py` Ollama `/api/chat` 2곳에 `options.num_gpu:0` 주입 — CLAUDE.md §11.4(Gemma CPU, GPU는 SDXL 전용) 코드 레벨 강제. 5종 동시 기동 시 SDXL과 GPU 경합으로 요약 타임아웃되던 환경 충돌 해소<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그 신설 없음. 응답 필드 1종(`cleaned_audio`) 추가만 (Forbidden 무관 — 신규 이벤트/테이블 아님). |
 | 2026-06-18 | 0.2.17 | **token_usage_log 영속화 갭 정합화** (QA phase1 05~11 사전검증 검출, 사용자 (b) 갭 판단):<br>**배경**: `token_usage_log` 테이블이 §11.5 ORM에 정의돼 있었으나 backend 코드 어디에서도 INSERT하지 않던 미구현 갭. 토큰 사용량이 debug 모드 SSE `token_usage`로만 전달되고 DB에 영속화되지 않음.<br>**§11.6 `TokenUsageRepository` 신설**:<br>- `add(turn_id, model, input_tokens, output_tokens, cost_usd: str, candidate_id=None, cache_read_tokens=0, cache_creation_tokens=0) -> int`<br>- `list_by_turn(turn_id) -> list[dict]`<br>- 캐시 토큰(`cache_read_tokens`/`cache_creation_tokens`)은 직접 컬럼 부재로 `breakdown_json`에 JSON 직렬화 저장 (SSE §6.3.8 키명 동일). 스키마 변경 0건(Forbidden 5 회피)<br>**코드 배선 (SoT 표면 변화 없음, 동기 기록용)**:<br>- `db/repositories/token_usage_repo.py` 신규 + `repositories/__init__.py` export<br>- `orchestrator.py` step 13 (debug 게이트) — SSE emit과 동일 값으로 `TokenUsageRepository.add(...)` 호출 추가. `candidate_id=None`(메인 턴), `cost_usd="0.0"`<br>- `api/scene.py` `_run_turn` — 단일 `db` AsyncSession 공유로 repo 주입 + 기존 commit이 영속화<br>- regen 경로는 token_usage SSE 자체를 송출하지 않아 본 패치 1차에서 미추가 → 아래 후속 패치로 처리<br>**regen 경로 후속 (동일 v0.2.17, 사용자 추가 지시)**:<br>- §6 Regenerate SSE 시퀀스가 "`token_usage`는 debug 모드 시 발화"로 명시하나 `regen/manager.py`에 emit 코드가 부재하던 갭 해소<br>- `regen/manager.py` step 12.5 (regen_candidates INSERT 직후, regen_completed 직전): debug 게이트 안에서 `emit_token_usage` + `TokenUsageRepository.add(candidate_id=<후보 id>)` 추가<br>- token_usage SSE는 기존 17종 이벤트, `TokenUsagePayload`에 candidate_id 미추가 (v0.2.0 변경이력의 candidate_id 부여 4종 페이로드 정합) — 후보 식별은 DB `token_usage_log.candidate_id` 컬럼으로 추적<br>- `api/scene.py` `_run_regen`: 단일 db AsyncSession 공유로 `RegenManager`에 repo 주입<br>**비기능 패치**: SSE 이벤트·엔드포인트·DB 스키마·메타 태그·페이로드 필드 신설 없음. 기존 테이블에 INSERT 경로 + 기존 이벤트 발화만 추가 (Forbidden 무관). |
+| 2026-06-20 | 0.2.18 | **`debug_capture` 신규 SSE 이벤트 추가 (SSE 17→18종, Forbidden 9 정식 패치)**:<br>**배경**: DebugConsole Prompts(S16-02)·Responses(S16-03) 탭이 영원히 빈 미명시 피처를 QA가 검출. 전달 채널이 SoT·백엔드·프론트 3중으로 부재 → 신규 이벤트 추가 필요(메인 세션 단독, 사용자 first call 완료).<br>**§6.2 이벤트 종류 헤더**: 보조 3종 → **4종** (`debug_capture` 추가). 총 18종 = 정상 9 + Regen 2 + Branch 3 + 보조 4. (Branch는 그대로 3종 — `branch_failed`는 SoT 정식 분류상 보조에 속함. UI_SPEC 산식도 동일 분류 유지)<br>**§6.3.18 `debug_capture` 신규**:<br>- 페이로드: `turn_id` / `prompt_sections[{label,content,order}]` / `raw_response`(파싱 전 원문) / `parsed_meta_tags[{tag,content}]` / `final_text`<br>- 발화: 모든 처리 종료 후 `turn_complete` **직전**, `debug.enabled` 시 1회 (token_usage §6.3.8 동형). Regen 경로 미발화<br>- 게이트: 이벤트 발화=`debug.enabled` / `prompt_sections`=`debug.enabled && debug.log_prompts`(빈 배열 fallback) / 응답 3필드=`debug.enabled`. 기존 DebugConfig §11 토글 존중<br>**§6.4 순서 보장**: `debug_capture`를 도착 순서 무보장 그룹에 추가 + `turn_complete` 앞 발화 제약 명시 (프론트가 종료 신호 수신 시 연결 닫음)<br>**선례**: `memory_updated.trigger` enum 확장(v0.2.15 gauge_changed)에 이은 **신규 SSE 이벤트 정식 추가 첫 사례**.<br>**후속 코드 작업 (별도 디스패치)**: backend `sse/emitter.py` enum +1 · `schemas/sse.py` `DebugCapturePayload` · orchestrator raw 응답 캡처 / frontend `useSceneStream.ts` 핸들러 · `DebugConsole.tsx` `appendPrompt`/`appendResponse` setter · `play.$id.tsx` 배선. |
