@@ -1,8 +1,8 @@
 # VNRPS UI Specification
 
 > **Project:** VNRPS (Visual Novel Role Playing Service)
-> **Version:** 0.1.5 (컴파일드 타워 — GaugePanel 컴포넌트 추가 (14종 → 15종) + memory_updated.trigger=gauge_changed UI 매핑)
-> **Last Updated:** 2026-06-03
+> **Version:** 0.1.6 (debug_capture SSE 이벤트 매핑 — SSE 17종 → 18종, DebugConsole Prompts/Responses 전달 채널 정정)
+> **Last Updated:** 2026-06-20
 > **참조 문서:** `ARCHITECTURE.md` (§3.1, §3.4.2, §4.13~4.15, §4.17), `API_SPEC.md` (§5, §6, §8.1), `DESIGN.md` (Portal Style Reference)
 > **베이스 자산:** `vnrps-template.zip` (사멜 직접 정리본, Lovable 생성)
 
@@ -1261,7 +1261,7 @@ type SettingsContextValue = {
 - ARCHITECTURE/API_SPEC의 에러 코드 매핑
 
 **API 매핑**
-- Prompts/Responses: 백엔드에서 `debug_mode=true` 일 때 SSE `token_usage` 이벤트 + 별도 `/debug/last_prompt` (Should-Have)
+- Prompts/Responses: SSE `debug_capture` 이벤트 (v0.2.18, API_SPEC §6.3.18). `debug.enabled` 시 `turn_complete` 직전 1회 발화. Prompts 탭 = `prompt_sections`(`log_prompts` 종속), Responses 탭 = `raw_response`/`parsed_meta_tags`/`final_text`. 프론트 `useDebugConsoleData`의 `appendPrompt`/`appendResponse` setter가 수신
 - Token Usage: SSE `token_usage` 이벤트 누적
 - Memory: `POST /memory/list` (각 tier)
 - SSE Stream: 클라이언트 측 EventSource raw 캡처
@@ -1482,7 +1482,7 @@ interface GaugeCharacterState {
 
 ## 7. SSE 이벤트 ↔ 컴포넌트 매핑
 
-API_SPEC.md §6.3의 SSE 이벤트 17종을 프론트 컴포넌트 동작에 매핑.
+API_SPEC.md §6.3의 SSE 이벤트 18종을 프론트 컴포넌트 동작에 매핑.
 
 ### 7.1 정상 턴 이벤트 (9종)
 
@@ -1518,13 +1518,14 @@ API_SPEC.md §6.3의 SSE 이벤트 17종을 프론트 컴포넌트 동작에 매
 | `branch_progress` | `stage` ("sqlite"/"chroma"/"images"), `progress_pct` | Play.tsx | Toast 업데이트 |
 | `branch_completed` | `new_session_id`, `session_meta` | Play.tsx + SessionSidebar | Toast dismiss, 새 세션으로 자동 전환, SessionSidebar 갱신 |
 
-### 7.4 보조 이벤트 (3종)
+### 7.4 보조 이벤트 (4종, v0.2.18 갱신)
 
 | 이벤트 | 페이로드 핵심 | 처리 컴포넌트 | UI 동작 |
 |---|---|---|---|
 | `turn_paused` | `reason` ("refusal_max_retry" 등) | Play.tsx | LLMSwitcher 다이얼로그 활성 (재시도 / Gemini 전환 / 건너뛰기) |
 | `branch_failed` | `error_code`, `partial_progress` | Play.tsx | Toast 에러, 부분 진행분 정리 안내 |
 | `error` | `stage` (llm_call/tts_call/image_call/memory/internal/branch), `code`, `message`, `fatal`, `fallback_applied` | Play.tsx | `fatal: false` → Toast 경고 + 폴백 진행 (예: `tts_call` 실패 시 AudioQueue 무음, `image_call` 실패 시 [IMG] 자리 빈 공간 유지). `fatal: true` → SSE 종료 + 입력창 복원 + ConfirmDialog 에러 메시지 |
+| `debug_capture` | `turn_id`, `prompt_sections`, `raw_response`, `parsed_meta_tags`, `final_text` | DebugConsole | `debug.enabled` 시 `turn_complete` 직전 1회. `appendPrompt`(Prompts 탭, `log_prompts` 시) + `appendResponse`(Responses 탭) setter 호출. (v0.2.18 신규, API_SPEC §6.3.18) |
 
 ### 7.5 SSE 처리 hook (구현 가이드)
 
@@ -1541,7 +1542,7 @@ eventSource.addEventListener('text_chunk', (e) => {
 eventSource.addEventListener('audio_fragment', (e) => {
   audioQueue.push(decodeBase64(JSON.parse(e.data).audio_b64));
 });
-// ... 17종 동일 패턴
+// ... 18종 동일 패턴
 ```
 
 `useRegenCandidates` — RegenCompareBar의 후보 풀 상태 관리. `regen_started` 시 새 후보 push, `regen_completed` 시 인디케이터 해제.
@@ -1554,7 +1555,7 @@ eventSource.addEventListener('audio_fragment', (e) => {
 
 1. 사용자가 textarea에 입력 + Enter (또는 ➤ 버튼)
 2. 클라이언트: 입력값 검증 (빈 입력 차단) → user TurnBlock 즉시 push (낙관적 UI) → 입력창 클리어 + 비활성
-3. `POST /scene/turn` SSE 연결 → 이벤트 17종 처리
+3. `POST /scene/turn` SSE 연결 → 이벤트 18종 처리
 4. `turn_started`: 로딩 인디케이터 (라나 아바타 자리에 typing 점 3개)
 5. `text_chunk` 도착: 새 character/narration TurnBlock 마운트 + typewriter 시작
 6. `audio_fragment` 도착: 무음 → 음성 재생 시작, waveform 활성
@@ -1778,6 +1779,20 @@ Tailwind 기본 브레이크포인트 사용:
 
 **참조 API_SPEC 버전 갱신**: v0.2.14 → v0.2.15
 **참조 ARCHITECTURE 버전 갱신**: v0.2.10 → v0.2.15
+
+### v0.1.6 (2026-06-20) — debug_capture SSE 이벤트 매핑 (17종 → 18종)
+
+**배경**: DebugConsole Prompts/Responses 탭이 영원히 빈 미명시 피처를 QA(S16-02/03)가 검출. 전달 SSE 이벤트가 명세에 부재 → API_SPEC v0.2.18에서 `debug_capture` 신규 정의(Forbidden 9 정식 패치).
+
+**§7 SSE 이벤트 ↔ 컴포넌트 매핑 갱신**:
+- 헤더 카운트 "17종" → **18종** (L1485, §8.1 흐름 L1557, hook 주석)
+- **§7.4 보조 이벤트 3종 → 4종**: `debug_capture` 행 추가 (DebugConsole, `appendPrompt`/`appendResponse` setter 호출). Branch는 그대로 3종 — `branch_failed`는 SoT 정식 분류상 보조에 속함(API_SPEC §6.2 정상 9 + Regen 2 + Branch 3 + 보조 4 = 18)
+
+**§6.11 DebugConsole API 매핑 정정**:
+- 구 "Prompts/Responses: `debug_mode=true` 시 `token_usage` 이벤트 + 별도 `/debug/last_prompt` (Should-Have)" — `token_usage`는 토큰 통계 전용이라 프롬프트/응답 전달 불가, `/debug/last_prompt` 엔드포인트는 미존재(미명시 피처의 근원)
+- 신 "Prompts/Responses: SSE `debug_capture` 이벤트(API_SPEC §6.3.18). `debug.enabled` 시 `turn_complete` 직전 1회. Prompts=`prompt_sections`(`log_prompts` 종속), Responses=`raw_response`/`parsed_meta_tags`/`final_text`"
+
+**참조 API_SPEC 버전 갱신**: v0.2.15 → v0.2.18
 
 ### 향후 변경 예정 (Phase 1 후반 ~ Should-Have)
 

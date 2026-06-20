@@ -92,7 +92,7 @@ Phase 2 이후 신규 스코프는 `docs/testcase/phase2/` 신설.
 
 ### 3.2 SSE 이벤트 (turn/regen/branch 스트림 검증용)
 
-`turn_started · text_chunk · audio_fragment · scene_image · suggestions · memory_updated · token_usage · turn_complete · refusal_detected · turn_paused · regen_started · regen_completed · branch_started · branch_progress · branch_completed · error` (API_SPEC §6 — 총 17종)
+`turn_started · text_chunk · audio_fragment · scene_image · suggestions · memory_updated · token_usage · turn_complete · refusal_detected · turn_paused · regen_started · regen_completed · branch_started · branch_progress · branch_completed · branch_failed · error · debug_capture` (API_SPEC §6 — 총 18종, v0.2.18 debug_capture 추가)
 
 ---
 
