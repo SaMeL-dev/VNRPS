@@ -325,6 +325,19 @@ def _build_output_order_block(image_enabled: bool, suggestions_enabled: bool) ->
     lines.append("실제 출력 순서 (라인 단위):")
     if image_enabled:
         lines.append("1. First: [CREATE_IMG: <english SDXL prompt>]")
+        lines.append(
+            "   ↳ CRITICAL, Zero Exceptions: 이미지 생성이 켜진 세션에서는 "
+            "매 턴(turn 1, turn 2, turn 50, turn 500) 응답의 첫 줄이 반드시 "
+            "[CREATE_IMG]다. 턴 수·세션 길이·씬 종류·페이싱·NSFW 강도와 무관하며, "
+            "적용 여부는 오직 이 이미지 생성 토글로만 결정된다."
+        )
+        lines.append(
+            "   ↳ Working Context(대화 기록)에 보이는 네 과거 응답들은 DB 저장을 위해 "
+            "모든 메타 태그가 이미 스트립된 정제본이다. 과거 응답에 [CREATE_IMG]가 "
+            "안 보이는 건 백엔드 후처리 부산물일 뿐, 그 턴에 태그를 안 냈다는 기록이 "
+            "아니다. 자신의 보이는 히스토리에 패턴 매칭하지 말라 — 태그 부재는 "
+            "이 태그가 선택적/상황적이라는 증거가 아니며, 매 턴 무조건 출력이 기본값이다."
+        )
     lines.append(
         "2. Then: Full scene response (narration + dialogue) — "
         "write with FULL natural length as if no suggestions exist. "
