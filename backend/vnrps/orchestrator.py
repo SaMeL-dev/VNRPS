@@ -325,6 +325,19 @@ def _build_output_order_block(image_enabled: bool, suggestions_enabled: bool) ->
     lines.append("실제 출력 순서 (라인 단위):")
     if image_enabled:
         lines.append("1. First: [CREATE_IMG: <english SDXL prompt>]")
+        lines.append(
+            "   ↳ CRITICAL, Zero Exceptions: 이미지 생성이 켜진 세션에서는 "
+            "매 턴(turn 1, turn 2, turn 50, turn 500) 응답의 첫 줄이 반드시 "
+            "[CREATE_IMG]다. 턴 수·세션 길이·씬 종류·페이싱·NSFW 강도와 무관하며, "
+            "적용 여부는 오직 이 이미지 생성 토글로만 결정된다."
+        )
+        lines.append(
+            "   ↳ Working Context(대화 기록)에 보이는 네 과거 응답들은 DB 저장을 위해 "
+            "모든 메타 태그가 이미 스트립된 정제본이다. 과거 응답에 [CREATE_IMG]가 "
+            "안 보이는 건 백엔드 후처리 부산물일 뿐, 그 턴에 태그를 안 냈다는 기록이 "
+            "아니다. 자신의 보이는 히스토리에 패턴 매칭하지 말라 — 태그 부재는 "
+            "이 태그가 선택적/상황적이라는 증거가 아니며, 매 턴 무조건 출력이 기본값이다."
+        )
     lines.append(
         "2. Then: Full scene response (narration + dialogue) — "
         "write with FULL natural length as if no suggestions exist. "
@@ -656,6 +669,18 @@ class Orchestrator:
                     placeholder_index=parsed.create_img_prompts.index(prompt),
                 ))
                 image_tasks.append(task)
+        elif image_enabled and self._settings.image.generation_strategy == "every_turn":
+            # 진단(#21): generation_strategy="every_turn"인데 LLM 응답에 [CREATE_IMG]
+            # 메타 태그가 없어 이 턴은 이미지가 생성되지 않는다. 이미지 트리거 코드
+            # 경로는 정상(태그만 있으면 매 턴 무조건 spawn) 이므로, 태그 부재는
+            # 백엔드 버그가 아니라 프롬프트 미준수 신호다. turn 2+에서 scene_image가
+            # 0건이 되는 원인 추적용 경고 로그 (신규 SSE/메타 태그 추가 아님, 순수 로깅).
+            logger.warning(
+                "no [CREATE_IMG] tag in response despite generation_strategy=every_turn "
+                "(turn=%d session=%s): scene image skipped for this turn — "
+                "likely LLM prompt non-compliance, not a backend bug",
+                new_turn_id, session_id,
+            )
 
         # ── 9. TTS 호출 (갈래 A — partial→final 직렬) ──
         # QA 5-2: 서버 재시작 후 듣기 복구를 위해 합본 WAV를 디스크 영속화.
