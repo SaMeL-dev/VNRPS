@@ -1,0 +1,24 @@
+# paths.local.ps1 — 개인 환경 경로 설정
+#
+# 이 파일을 paths.local.ps1로 복사한 뒤 본인 환경에 맞게 값을 채워주세요.
+# paths.local.ps1은 .gitignore 처리되어 git에 올라가지 않습니다.
+# start-vnrps.ps1이 이 파일을 자동으로 읽어 각 서비스를 실행합니다.
+#
+# backend/, frontend/ 경로는 별도 설정이 필요 없습니다 — start-vnrps.ps1이
+# 자기 자신의 위치(리포 루트)를 기준으로 자동 계산합니다.
+
+$Paths = @{
+    # ComfyUI 설치 폴더 (portable 배포판 루트)
+    ComfyUIDir      = 'C:\LocalAI\ComfyUI_windows_portable'
+    # ComfyUIDir 기준 상대경로의 실행 배치파일. GPU 종류에 맞게 조정
+    # (예: run_nvidia_gpu.bat / run_cpu.bat)
+    ComfyUIBat      = 'run_nvidia_gpu.bat'
+
+    # GPT-SoVITS 설치 폴더
+    GPTSoVITSDir    = 'C:\LocalAI\GPT-SoVITS-v2pro-20250604'
+    # GPTSoVITSDir 기준 상대경로의 파이썬 실행파일
+    GPTSoVITSPython = 'runtime\python.exe'
+
+    # Ollama 트레이 앱 실행파일 전체 경로
+    OllamaExe       = 'C:\Users\<사용자명>\AppData\Local\Programs\Ollama\ollama app.exe'
+}

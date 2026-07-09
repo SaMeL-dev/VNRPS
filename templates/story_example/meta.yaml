@@ -1,0 +1,37 @@
+story_id: example_character
+title: "예시 캐릭터 이름"
+subtitle: "한 줄 부제"
+
+description: |
+  캐릭터 소개 2~4줄.
+  성격, 사용자와의 관계 설정, 전체적인 장르 톤을 간단히 기술.
+
+# UI 표시 (EpisodesBrowser / EpisodeCard — UI_SPEC §6.13)
+cover_image: assets/backgrounds/cover.png  # 직접 준비 필요 (플레이스홀더 이미지 없음)
+tags: [태그1, 태그2, 태그3]
+
+# 시작 씬 — 단수 키 + 본문 직접 임베드
+# 백엔드 loader.get_opening_scene() → meta.get("opening_scene") string 반환
+# → scene.py turn_id=0 INSERT (assistant_response=opening)
+# scenes/opening_default.md는 사람이 읽기 좋은 별도 보관용 (백엔드는 이 필드만 사용)
+opening_scene: |
+  [CREATE_IMG: <ComfyUI 프롬프트 — 캐릭터 외형을 나타내는 태그 나열>]
+
+  *상황을 여는 지문 1~2문장.*
+
+  [IMG]
+
+  "<캐릭터의 첫 대사.>"
+
+  *캐릭터의 반응이나 태도를 보여주는 지문.*
+
+  [SUGGESTIONS: <선택지 1>|||<선택지 2>|||<선택지 3>]
+
+# 메타
+author: <작성자명>
+version: "1.0"
+created_at: "YYYY-MM-DD"
+language: ko  # 응답 언어. ko / en 등
+content_rating: general  # general | adult
+# adult로 바꿀 경우 stages.yaml·persona.yaml에 성인 콘텐츠 정책을 직접 정의해야 함.
+# VNRPS 프레임워크 자체는 콘텐츠 등급을 강제하지 않음 — 전적으로 캐릭터 제작자 책임.

@@ -22,9 +22,6 @@ import httpx
 
 _NARRATION_PATTERN = re.compile(r"\*(.*?)\*", re.DOTALL)
 
-_DEFAULT_REF_AUDIO = "C:/LocalAI/Voice-Train/kr__mutsukinewyear_battle_victory_2.ogg"
-_DEFAULT_PROMPT_TEXT = "우후후? 조금은 재미있었구? 뭐... 합격점이려나?"
-
 _WAV_HEADER_SIZE = 44
 # 32000 Hz * 1 channel * 2 bytes = 64000 bytes/sec ≈ 1초
 _CHUNK_THRESHOLD = 64000
@@ -168,6 +165,10 @@ def _pcm_duration_ms(
     return int(pcm_bytes * 1000 / bytes_per_sec)
 
 
+class TTSConfigError(RuntimeError):
+    """TTS 레퍼런스 보이스 미설정. config.yaml 안내 목적의 명확한 초기 에러."""
+
+
 @dataclass(frozen=True)
 class AudioFragment:
     audio_b64: str
@@ -196,8 +197,8 @@ class TTSDispatcher:
     def __init__(
         self,
         host: str | None = None,
-        ref_audio_path: str = _DEFAULT_REF_AUDIO,
-        prompt_text: str = _DEFAULT_PROMPT_TEXT,
+        ref_audio_path: str = "",
+        prompt_text: str = "",
         text_split_method: str = "cut1",
         streaming_mode: int = 1,
     ) -> None:
@@ -227,6 +228,13 @@ class TTSDispatcher:
         prepared = prepare_tts_text(text, voice_mode)
         if not prepared:
             return
+
+        # 레퍼런스 보이스 미설정 시 GPT-SoVITS의 불친절한 에러 전에 초기 차단.
+        if not self._ref_audio or not self._prompt_text:
+            raise TTSConfigError(
+                "TTS 레퍼런스 보이스가 설정되지 않았습니다. "
+                "config.yaml의 tts.ref_audio_path / tts.prompt_text를 설정하세요."
+            )
 
         payload = {
             "text": prepared,

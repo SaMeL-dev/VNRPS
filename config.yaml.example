@@ -1,0 +1,53 @@
+# config.yaml.example — VNRPS 개인 환경 설정 템플릿
+#
+# 이 파일을 config.yaml로 복사한 뒤 본인 환경에 맞게 값을 채우세요.
+# config.yaml은 .gitignore 처리되어 git에 올라가지 않습니다.
+# 파일이 아예 없어도 백엔드는 아래와 동일한 기본값으로 기동됩니다 —
+# 실제로 값을 바꿔야 하는 항목만 "필수" 표시를 확인하세요.
+
+llm:
+  main_provider: claude       # claude | gemini
+  fallback_provider: gemini
+  summary_provider: ollama
+  claude:
+    api_key: ""                # 비워두면 .env의 ANTHROPIC_API_KEY 사용. 여긴 fallback 전용.
+  gemini:
+    api_key: ""                # 비워두면 .env의 GEMINI_API_KEY 사용. 여긴 fallback 전용.
+
+tts:
+  host: "127.0.0.1"
+  port: 9880
+  # 필수 — GPT-SoVITS 레퍼런스 보이스 자산. 본인이 학습/보유한 보이스 클론 파일로 채우세요.
+  # 비워두면 TTS 호출 시 명확한 에러와 함께 텍스트 전용으로 폴백합니다.
+  ref_audio_path: ""
+  prompt_text: ""              # 위 오디오 파일의 스크립트(대사) 원문
+
+image:
+  host: "127.0.0.1"
+  port: 8188
+  workflow_path: "backend/vnrps/image/workflows/sdxl_anime.json"
+  # 필수 — 위 워크플로 JSON의 ckpt_name을 본인 ComfyUI에 실제 설치된 체크포인트
+  # 파일명으로 직접 수정해야 이미지 생성이 동작합니다.
+  # 상세: backend/vnrps/image/workflows/README.md
+
+ollama:
+  host: "127.0.0.1"
+  port: 11434
+  model: "gemma4:e4b"          # 본인 Ollama에 설치된 요약용 모델 태그로 교체 가능
+
+story:
+  active: "example_character"  # stories/{story_id}/ 폴더명. templates/story_example/를
+                                # stories/example_character/로 복사하면 그대로 동작합니다.
+
+# 아래는 기본값 그대로 두어도 무방한 항목들 (참고용 전체 목록)
+memory:
+  working_context_window: 10
+  short_term_max_slots: 6
+  long_term_promote_threshold: 6
+
+suggestions:
+  enabled: true
+  click_auto_send: false
+
+nsfw:
+  enabled: true                # false로 두면 content_rating: adult 스토리 진입 시 별도 처리 필요

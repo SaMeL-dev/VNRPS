@@ -4,7 +4,18 @@ from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import FastAPI
 
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+# .env 로드: 리포 루트 우선 (.env.example이 루트에 위치, 사용자가 루트에서 복사).
+# backend/.env는 하위 호환용 fallback (기존 실행 스타일). __file__ 절대 경로 기준이라
+# cwd가 backend/든 리포 루트든 안전. load_dotenv는 이미 설정된 os.environ을 덮지 않으므로
+# 루트를 먼저 로드하면 루트 값이 우선된다.
+# backend/vnrps/main.py → parent x3 = 리포 루트, parent x2 = backend/
+_MAIN_PATH = Path(__file__).resolve()
+for _env_candidate in (
+    _MAIN_PATH.parent.parent.parent / ".env",  # 리포 루트
+    _MAIN_PATH.parent.parent / ".env",          # backend/ (legacy)
+):
+    if _env_candidate.exists():
+        load_dotenv(_env_candidate)
 
 # vnrps.* 로거를 stdout에 출력. uvicorn은 자기 logger(uvicorn.access/error)에만
 # 핸들러를 붙이고 root에는 안 붙이므로, vnrps.* INFO/WARNING이 통째로 폐기되어

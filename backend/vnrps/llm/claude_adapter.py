@@ -107,7 +107,8 @@ class ClaudeAdapter:
         api_key: str | None = None,
         model: ClaudeModelId = "claude-opus-4-7",
     ) -> None:
-        self._api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+        # ARCHITECTURE §805 "환경변수 ANTHROPIC_API_KEY 우선": env var 우선, config 값 fallback.
+        self._api_key = os.environ.get("ANTHROPIC_API_KEY", "") or (api_key or "")
         self._model: ClaudeModelId = model
         self._client: AsyncAnthropic | None = None
         # last_usage 키: input_tokens / output_tokens / cache_read_tokens / cache_creation_tokens

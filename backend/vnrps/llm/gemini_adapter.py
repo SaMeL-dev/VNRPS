@@ -21,7 +21,8 @@ class GeminiAdapter:
         model: str = "gemini-3.1-pro-preview",
         temperature: float = 1.1,
     ) -> None:
-        self._api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        # ARCHITECTURE §811 "환경변수 GEMINI_API_KEY 우선": env var 우선, config 값 fallback.
+        self._api_key = os.environ.get("GEMINI_API_KEY", "") or (api_key or "")
         self._model_name = model
         self._temperature = temperature
         self._safety_settings = {

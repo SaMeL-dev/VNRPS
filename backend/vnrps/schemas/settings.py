@@ -44,6 +44,14 @@ class MemoryConfig(BaseModel):
     long_term_promote_threshold: int = 6
 
 
+class OllamaConfig(BaseModel):
+    # 씬 요약 LLM (Gemma 4 E4B) — Ollama 엔드포인트.
+    # 셀프호스터가 config.yaml에서 다른 Ollama 모델 태그로 코드 수정 없이 교체 가능.
+    host: str = "127.0.0.1"
+    port: int = 11434
+    model: str = "gemma4:e4b"
+
+
 class SuggestionsConfig(BaseModel):
     enabled: bool = True
     click_auto_send: bool = False
@@ -63,6 +71,10 @@ class TTSConfig(BaseModel):
     voice_mode: Literal["full", "dialogue_only"] = "dialogue_only"
     text_split_method: str = "cut1"
     streaming_mode: int = 1
+    # GPT-SoVITS 레퍼런스 보이스 (사용자별 보이스 클론 자산). 하드코딩 금지.
+    # 빈 값이면 TTSDispatcher가 초기에 명확한 설정 안내 에러를 던진다.
+    ref_audio_path: str = ""
+    prompt_text: str = ""
 
 
 class DBConfig(BaseModel):
@@ -104,11 +116,13 @@ class DebugConfig(BaseModel):
 
 
 class StoryConfig(BaseModel):
-    active: str = "lana_default"
+    # 공개 템플릿(templates/story_example → stories/example_character)을 그대로
+    # 복사만 해도 config.yaml 수정 없이 기동되도록 중립 기본값 사용.
+    active: str = "example_character"
 
 
 class SessionConfig(BaseModel):
-    default_title: str = "라나와의 첫 만남"
+    default_title: str = "새로운 만남"
 
 
 class NSFWConfig(BaseModel):
@@ -118,6 +132,7 @@ class NSFWConfig(BaseModel):
 class AppSettings(BaseModel):
     llm: LLMConfig = LLMConfig()
     memory: MemoryConfig = MemoryConfig()
+    ollama: OllamaConfig = OllamaConfig()
     db: DBConfig = DBConfig()
     tts: TTSConfig = TTSConfig()
     image: ImageConfig = ImageConfig()
