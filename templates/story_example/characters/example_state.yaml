@@ -1,0 +1,45 @@
+# 캐릭터 동적 상태 초기값 템플릿
+# relations / goals 시스템 초기 시드 (ARCHITECTURE §3.4 — Relations·Goals 계층)
+# 본 파일은 새 세션 생성 시 session.db relations/goals 테이블에 복사됨.
+#
+# 파일명은 characters/{character_id}_state.yaml 형식을 따르세요.
+
+character_id: example_character
+display_name: <캐릭터 표시 이름>
+
+# Relations 초기값 (세션 시작 시 relations 테이블 시드)
+relations:
+  affection: 30   # 호감도 (0~100). stages.yaml gauges.affection.initial과 항상 동일하게 유지.
+  trust: 20       # 신뢰도 (0~100). 현재 게이지 시스템 미사용 — 참고용 시드값.
+  arousal: 0      # 현재 게이지 시스템 미사용 — 참고용 시드값.
+
+# Goals 초기값 (세션 시작 시 goals 테이블 시드)
+goals:
+  - description: "<캐릭터가 사용자와의 관계에서 원하는 것 1>"
+    priority: 1
+  - description: "<목표 2>"
+    priority: 2
+  - description: "<목표 3>"
+    priority: 3
+
+# 외형 (ComfyUI 이미지 생성 시 참조)
+appearance:
+  # 스토리 설정 (서술용)
+  hair: <머리색·스타일>
+  eyes_story: <눈동자색>
+  body_type: <체형>
+
+  # ComfyUI 프롬프트 베이스 — persona.yaml/opening_scene의 [CREATE_IMG]와 일관되게 유지
+  comfyui_base: "<ComfyUI 프롬프트 태그 나열>"
+  outfit_default: <기본 복장>
+  outfit_casual: <캐주얼 복장>
+
+# 성격 앵커 (archetype 드리프트 방지)
+personality_anchor:
+  archetype: <한 단어로 요약한 캐릭터 원형>
+  core_traits:
+    - <특성1>
+    - <특성2>
+    - <특성3>
+  no_drift: true  # 시간 흐름에 따른 archetype 약화 금지
+  breaking_points_enabled: false  # true로 바꾸면 persona.yaml의 무너짐 트리거 적용

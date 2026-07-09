@@ -57,9 +57,9 @@ dist/
 # TanStack Router 자동 생성물 (플러그인이 빌드 시 생성, 수동 편집 금지)
 **/routeTree.gen.ts
 
-# 통합 실행 프로그램
-start-vnrps.bat
-start-vnrps.ps1
+# 개인 환경 경로 (ComfyUI/GPT-SoVITS/Ollama 절대경로 — paths.local.ps1.example 참조)
+# start-vnrps.bat / start-vnrps.ps1 자체는 상대경로만 사용해 공개 리포에 포함됨
+paths.local.ps1
 
 # QA 런타임 산출물 (서버 로그·스크린샷·휘발성 리포트)
 logs/

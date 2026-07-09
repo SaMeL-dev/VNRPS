@@ -31,7 +31,7 @@
   },
   "4": {
     "inputs": {
-      "ckpt_name": "divingIllustrious_nijimutedcolorVol2.safetensors"
+      "ckpt_name": "<YOUR_SDXL_CHECKPOINT>.safetensors"
     },
     "class_type": "CheckpointLoaderSimple",
     "_meta": {

@@ -14,7 +14,16 @@ import httpx
 
 # Ollama 추론 CPU 강제 옵션 (CLAUDE.md §11.4 — GPU는 SDXL 전용, Gemma 요약은 CPU).
 # num_gpu=0 → 해당 추론을 GPU에 올리지 않고 CPU로 실행. ComfyUI SDXL과 GPU 경합 방지.
+# ⚠ 의도된 하드코딩(자원 분배 정책). config로 노출하지 않는다.
 _CPU_OPTIONS = {"num_gpu": 0}
+
+# 최후 폴백 상수 (오픈소스 셀프호스팅 배선 실패 시에만 사용).
+# ⚠ 이 값들은 "설정의 단일 소스"가 아니다. 단일 소스는 config.yaml의 ollama 섹션이며,
+#   SettingsManager → deps.get_memory_manager → SummaryService(host=, model=) 경로로
+#   주입된다. 아무것도 주입되지 않았을 때를 대비한 안전망일 뿐이다.
+# 우선순위: 생성자 인자(config 주입) > 환경변수(OLLAMA_HOST/OLLAMA_MODEL) > 아래 폴백 상수.
+_FALLBACK_OLLAMA_HOST = "http://127.0.0.1:11434"
+_FALLBACK_OLLAMA_MODEL = "gemma4:e4b"
 
 # 기본 타임아웃 150s (GitHub issue #25): CPU(num_gpu=0) Gemma 추론은 솔로 ~41s지만
 # 병렬 재요약 연타 시 Ollama NUM_PARALLEL=1 직렬 큐(깊이 ~3)에서 누적 latency가
@@ -38,11 +47,20 @@ class SummaryService:
     def __init__(
         self,
         host: str | None = None,
-        model: str = "gemma4:e4b",
+        model: str | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
     ) -> None:
-        self._host = host or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
-        self._model = model
+        """Args:
+            host: Ollama 엔드포인트. 설정의 단일 소스는 config.yaml의 ollama.host/port이며
+                deps 계층이 조립해 주입한다. None이면 OLLAMA_HOST 환경변수 → 폴백 상수 순.
+            model: Ollama 모델 태그. 설정의 단일 소스는 config.yaml의 ollama.model이며
+                deps 계층이 주입한다. 오픈소스 셀프호스터는 config.yaml에서 다른 Gemma
+                변형이나 아예 다른 Ollama 모델로 코드 수정 없이 교체 가능. None이면
+                OLLAMA_MODEL 환경변수 → 폴백 상수 순으로 해석한다(하드코딩 상수 금지).
+        """
+        # 우선순위: 명시 인자(config 주입) > 환경변수 > 폴백 상수.
+        self._host = host or os.environ.get("OLLAMA_HOST") or _FALLBACK_OLLAMA_HOST
+        self._model = model or os.environ.get("OLLAMA_MODEL") or _FALLBACK_OLLAMA_MODEL
         self._timeout = timeout
 
     async def summarize_scene(self, scene_turns: list[dict]) -> dict[str, Any]:
@@ -133,7 +151,7 @@ class SummaryService:
             return json.loads(result["message"]["content"])
 
     async def health_check(self) -> dict:
-        """GET /api/tags + gemma4:e4b 모델 존재 확인."""
+        """GET /api/tags + 설정된 요약 모델(self._model) 존재 확인."""
         try:
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.get(f"{self._host}/api/tags")

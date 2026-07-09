@@ -121,6 +121,10 @@ class MemoryManager:
         self._memory_repo = memory_repo
         self._turns_repo = turns_repo
         self._embedding = embedding_service
+        # summary_service는 deps 계층이 config.yaml의 ollama.host/port/model로 조립해
+        # 주입하는 것이 정상 경로다(설정의 단일 소스 = config.yaml). 미주입 시의
+        # SummaryService()는 env(OLLAMA_HOST/OLLAMA_MODEL) → 폴백 상수로 해석되는
+        # 안전망일 뿐, 여기서 모델 태그를 하드코딩하지 않는다.
         self._summary = summary_service or SummaryService()
         self._settings = settings or MemoryConfig()
         # 백그라운드 재요약 태스크가 요청 범위 세션과 격리된 새 AsyncSession을 열기 위한 팩토리.

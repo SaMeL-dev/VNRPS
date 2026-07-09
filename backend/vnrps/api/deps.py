@@ -15,6 +15,7 @@ from vnrps.llm.gemini_adapter import GeminiAdapter
 from vnrps.llm.main_adapter import LLMAdapter
 from vnrps.memory.embedding import EmbeddingService
 from vnrps.memory.manager import MemoryManager
+from vnrps.memory.summary import SummaryService
 from vnrps.settings.manager import SettingsManager
 from vnrps.story.loader import StoryLoader
 from vnrps.tts.dispatcher import TTSDispatcher
@@ -51,20 +52,26 @@ class _AppServices:
         self.settings_manager = SettingsManager()
         s = self.settings_manager.settings
 
-        claude = ClaudeAdapter(model=s.llm.claude.model)
+        # api_key: 환경변수(ANTHROPIC_API_KEY/GEMINI_API_KEY) 우선, config 값 fallback.
+        # 우선순위는 각 어댑터 내부에서 결정 (ARCHITECTURE §805/811 "환경변수 우선").
+        claude = ClaudeAdapter(model=s.llm.claude.model, api_key=s.llm.claude.api_key)
         gemini = GeminiAdapter(
             model=s.llm.gemini.model,
             temperature=s.llm.gemini.temperature,
+            api_key=s.llm.gemini.api_key,
         )
         self.llm_adapter = LLMAdapter(claude=claude, gemini=gemini)
 
         self.tts_dispatcher = TTSDispatcher(
             host=s.tts.endpoint,
+            ref_audio_path=s.tts.ref_audio_path,
+            prompt_text=s.tts.prompt_text,
             text_split_method=s.tts.text_split_method,
             streaming_mode=s.tts.streaming_mode,
         )
         self.image_adapter = ComfyUIAdapter(
             host=s.image.endpoint,
+            workflow_path=s.image.workflow_path,
             prompt_node_id=s.image.prompt_node_id,
         )
 
@@ -121,11 +128,19 @@ class _AppServices:
         """
         embedding_service = self.get_embedding_service(story_id, user_id, session_id)
         settings = self.settings_manager.settings.memory
+        # 씬 요약 SummaryService를 config.yaml의 ollama 섹션으로 조립해 주입.
+        # 설정의 단일 소스 = config.yaml. 미주입 시 SummaryService 내부가 env/폴백으로 degrade.
+        ollama = self.settings_manager.settings.ollama
+        summary_service = SummaryService(
+            host=f"http://{ollama.host}:{ollama.port}",
+            model=ollama.model,
+        )
         return MemoryManager(
             memory_repo=memory_repo,
             turns_repo=turns_repo,
             embedding_service=embedding_service,
             settings=settings,
+            summary_service=summary_service,
             session_factory=session_factory,
         )
 

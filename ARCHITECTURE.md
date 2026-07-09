@@ -817,14 +817,17 @@ memory:
   short_term_slots: 5           # Short-term 슬롯 수
   long_term_topk: 5             # k-NN 검색 결과 수
   
-  summary_llm:
-    provider: "ollama"
-    model: "gemma4:e4b"
-    endpoint: "http://127.0.0.1:11434"
-  
   embedding:
     model: "BAAI/bge-m3"        # or "intfloat/multilingual-e5-small"
     chroma_db_path: "stories/{story}/users/{user}/sessions/{session}/chroma_db"
+
+# 씬 요약 LLM (Gemma 4 E4B) — Ollama 엔드포인트.
+# memory 하위가 아닌 최상위 섹션 (AppSettings.ollama, backend/vnrps/schemas/settings.py 실구현 정합).
+# 셀프호스터가 config.yaml에서 다른 Ollama 모델 태그로 코드 수정 없이 교체 가능.
+ollama:
+  host: "127.0.0.1"
+  port: 11434
+  model: "gemma4:e4b"
 
 # v0.2.3 신규: SQLite 통합 영속화 설정
 db:

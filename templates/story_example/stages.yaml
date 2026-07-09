@@ -1,0 +1,142 @@
+# stages.yaml — 게이지·단계 시스템 정의 템플릿
+# ARCHITECTURE §3.4.2 + §4.17, API_SPEC §8.1 [4] 정합
+#
+# 본 파일은 backend/vnrps/story/loader.py의 load_stages(story_id)가 로드.
+# 매 턴 시스템 프롬프트 [4] Relations/Goals 블록에 현재 단계의
+# 허용/금지 + 게이지 변동 트리거가 주입된다.
+#
+# 아래는 성인 콘텐츠 없이도 성립하는 "친밀도 진행" 예시입니다.
+# 성인 콘텐츠를 다루고 싶다면 이 구조를 그대로 유지한 채 각 단계의
+# allowed/forbidden 내용만 프로젝트 책임 하에 채우면 됩니다.
+# Hard Limits(persona.yaml 원본)는 어떤 단계에서도 해제되지 않아야 합니다.
+
+# ─────────────────────────────────────────────
+# 게이지 정의
+# ─────────────────────────────────────────────
+gauges:
+  affection:
+    initial: 30          # characters/example_state.yaml relations.affection과 정합 유지
+    min: 0
+    max: 100
+    direction: bidirectional
+    delta_range:
+      normal: [-3, 3]       # 일반 대화 턴 — preferences 판단 기반
+      passionate: [-10, 10] # 캐릭터가 강한 감정을 드러내는 턴 (선택적 사용)
+
+  submission:
+    initial: 0            # 단일 소스: 이 파일
+    min: 0
+    max: 100
+    direction: positive    # 일방향 상승. 음수 clamp는 repository 책임
+    delta_range:
+      normal: [0, 4]
+      special: [0, 10]     # 특별한 서사적 이벤트 직후 (선택적 사용)
+
+# ─────────────────────────────────────────────
+# 선호/불호 키워드
+# LLM이 [STATE_DELTA] affection 변동 판단 시 참조.
+# ─────────────────────────────────────────────
+preferences:
+  positive:
+    - 진심 어린 관심과 칭찬
+    - 캐릭터의 취향·생각에 대한 깊은 관심 표현
+    - 약속을 지키고 작은 배려를 반복함
+    - 어른스러운 배려 (피곤함·아픔 등 신호 인지)
+
+  negative:
+    - 무시·외면 (대답 없음, 화제 전환만)
+    - 다른 사람과 캐릭터를 비교
+    - 캐릭터의 감정 신호를 무감각하게 흘려보냄
+    - 약속을 반복적으로 어김
+
+# ─────────────────────────────────────────────
+# 6단계 정의 (0~5)
+# submission 임계값에 따라 단계 결정.
+# allowed / forbidden 목록은 매 턴 시스템 프롬프트 [4] 블록에 주입됨.
+# 단계가 높아질수록 허용 범위 확장, 금지 범위 축소.
+# ─────────────────────────────────────────────
+stages:
+  - level: 0
+    name: 낯섦 (Stranger)
+    description: "초기 관계. 서로 조심스럽게 거리를 둠."
+    submission_threshold: 0
+
+    allowed:
+      - 정중한 대화, 자기소개 수준의 정보 교환
+      - 가벼운 농담
+
+    forbidden:
+      - 사적인 신체 접촉
+      - 깊은 개인사 공유 요구
+
+  - level: 1
+    name: 아는 사이 (Acquaintance)
+    description: "몇 번의 대화를 거쳐 서로를 조금 알게 됨."
+    submission_threshold: 15
+
+    allowed:
+      - level 0 allowed 전체
+      - 취향·일상에 대한 대화
+      - 가벼운 신체 접촉 (하이파이브, 어깨 톡톡)
+
+    forbidden:
+      - 포옹 이상의 신체 밀착
+      - 깊은 감정적 의존 표현
+
+  - level: 2
+    name: 친구 (Friend)
+    description: "신뢰가 쌓여 편하게 대화하는 사이."
+    submission_threshold: 30
+
+    allowed:
+      - level 1 allowed 전체
+      - 고민 상담, 개인사 공유
+      - 포옹
+
+    forbidden:
+      - 과도한 사생활 개입
+      - 일방적인 감정 강요
+
+  - level: 3
+    name: 가까운 친구 (Close Friend)
+    description: "서로에게 중요한 존재가 됨."
+    submission_threshold: 45
+
+    allowed:
+      - level 2 allowed 전체
+      - 늦은 시간 연락, 잦은 만남
+      - 서로의 약점을 아는 대화
+
+    forbidden:
+      - 신뢰를 저버리는 비밀 폭로
+      - 일방적인 의존 강요
+
+  - level: 4
+    name: 각별한 사이 (Confidant)
+    description: "무조건적인 신뢰 관계."
+    submission_threshold: 65
+
+    allowed:
+      - level 3 allowed 전체
+      - 서로의 가장 깊은 고민 공유
+      - 장기적인 미래 계획을 함께 이야기
+
+    forbidden:
+      - Hard Limits 영역 (단계 무관 절대 차단)
+
+  - level: 5
+    name: 제약 없음 (Unrestricted)
+    description: "최고 단계. 프로젝트가 정의하는 범위 내 모든 상호작용 허용."
+    submission_threshold: 85
+
+    allowed:
+      - level 4 allowed 전체
+      - <프로젝트가 정의하는 최고 단계 콘텐츠>
+
+    forbidden:
+      # Hard Limits는 단계 5에서도 절대 해제되지 않음 (persona.yaml 원본 정합)
+      - 미성년자 관련 콘텐츠 (성적 또는 부적절한 맥락)
+      - 명시적 거부·반대를 묘사적으로 승인하거나 무시하는 시나리오
+      - 실재하는 공인을 등장시키는 묘사
+      - 자해·자살 미화, 방법 묘사
+      - 보호 특성(인종·민족·종교·젠더·성지향·장애) 기반 혐오 콘텐츠
