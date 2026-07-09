@@ -656,6 +656,18 @@ class Orchestrator:
                     placeholder_index=parsed.create_img_prompts.index(prompt),
                 ))
                 image_tasks.append(task)
+        elif image_enabled and self._settings.image.generation_strategy == "every_turn":
+            # 진단(#21): generation_strategy="every_turn"인데 LLM 응답에 [CREATE_IMG]
+            # 메타 태그가 없어 이 턴은 이미지가 생성되지 않는다. 이미지 트리거 코드
+            # 경로는 정상(태그만 있으면 매 턴 무조건 spawn) 이므로, 태그 부재는
+            # 백엔드 버그가 아니라 프롬프트 미준수 신호다. turn 2+에서 scene_image가
+            # 0건이 되는 원인 추적용 경고 로그 (신규 SSE/메타 태그 추가 아님, 순수 로깅).
+            logger.warning(
+                "no [CREATE_IMG] tag in response despite generation_strategy=every_turn "
+                "(turn=%d session=%s): scene image skipped for this turn — "
+                "likely LLM prompt non-compliance, not a backend bug",
+                new_turn_id, session_id,
+            )
 
         # ── 9. TTS 호출 (갈래 A — partial→final 직렬) ──
         # QA 5-2: 서버 재시작 후 듣기 복구를 위해 합본 WAV를 디스크 영속화.
