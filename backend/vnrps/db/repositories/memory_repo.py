@@ -99,8 +99,24 @@ class MemoryRepository:
     # ── edit ──
 
     async def edit(
-        self, session_id: str, tier: str, entry_id: str, patch: dict
+        self,
+        session_id: str,
+        tier: str,
+        entry_id: str,
+        patch: dict,
+        mark_user_edited: bool = True,
     ) -> dict:
+        """메모리 엔트리 필드 patch 적용.
+
+        mark_user_edited (기본 True): 사용자 직접 편집 경로 하위호환 유지.
+        True면 기존 동작대로 `edited_by_user=True`를 무조건 강제한다.
+
+        False면 시스템 자동 재요약 경로(memory/manager.py의
+        `_resummarize_short_term` / `_resummarize_long_term`) 호출용.
+        `edited_by_user`를 강제로 True로 덮어쓰지 않는다 — `_EDITABLE_FIELDS`에
+        `edited_by_user`가 없어 patch로도 넘어오지 않으므로, 이 경우 해당 컬럼은
+        UPDATE 대상에서 제외되어 기존 DB 값이 그대로 보존된다 (GitHub #24).
+        """
         model = self._get_model(tier)
         allowed = _EDITABLE_FIELDS[tier]
         filtered = {k: v for k, v in patch.items() if k in allowed}
@@ -110,7 +126,8 @@ class MemoryRepository:
         if "characters" in filtered and isinstance(filtered["characters"], list):
             filtered["characters"] = json.dumps(filtered["characters"], ensure_ascii=False)
 
-        filtered["edited_by_user"] = True
+        if mark_user_edited:
+            filtered["edited_by_user"] = True
         filtered["updated_at"] = datetime.utcnow()
 
         stmt = (
@@ -127,7 +144,11 @@ class MemoryRepository:
             "tier": tier,
             "updated_fields": list(filtered.keys()),
             "updated_at": filtered["updated_at"],
-            "edited_by_user": True,
+            # mark_user_edited=False 경로는 컬럼을 건드리지 않으므로(기존 DB 값 보존)
+            # 여기서 실제 DB 값을 재조회하지 않는다. 호출부(memory-agent 후속 처리)는
+            # 이 반환값의 edited_by_user를 소비하지 않는 경로(resummarize)에서만
+            # False를 넘기므로 무해하다.
+            "edited_by_user": mark_user_edited,
         }
 
     # ── add ──
