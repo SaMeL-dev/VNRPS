@@ -986,6 +986,7 @@ class MemoryManager:
                 tier="short_term",
                 entry_id=entry_id,
                 patch=patch,
+                mark_user_edited=False,
             )
             logger.info(
                 "_resummarize_short_term 완료: %s trigger=%s", entry_id, trigger
@@ -1119,6 +1120,7 @@ class MemoryManager:
                 tier="long_term",
                 entry_id=entry_id,
                 patch=patch,
+                mark_user_edited=False,
             )
 
             # ChromaDB embedding 재생성 (Forbidden 6 규칙 유지: entry_id 변경 없음)
